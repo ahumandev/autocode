@@ -24,7 +24,9 @@ Follow these instructions before reviewing/writing professional articles/reports
 ## Style Rules
 
 - Add introduction if missing. State article topic, but not main argument or point. Trigger curiosity. Do not offend groups or people strongly opposed to main argument.
-- Write articles in third person
+- Write articles in third person, like textbook.
+- Content must be convincing, not "the article position view..." or "the article favour..." as disagree with own content.
+- Never refer to own article - just deliver message/content.
 - Replace arrogant, offensive, or divisive tone. Replace sarcasm and rhetorical questions with objective statements.
 - Write diplomatically. Do not offend people groups.
 - Use professional tone. Explain academic and technical words in basic layman terms for non-Christians.
