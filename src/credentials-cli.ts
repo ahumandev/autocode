@@ -49,7 +49,7 @@ export interface CredentialsCliDependencies {
 }
 
 type CliErrorReason = "usage" | "tty" | "sid" | "aborted"
-type WriteProvider = "windows-credential-manager" | "plaintext"
+type WriteProvider = "windows" | "text"
 
 interface WriteCommand {
     command: "set" | "import-env"
@@ -90,8 +90,8 @@ const CREDENTIAL_ERROR_MESSAGES: Readonly<Record<CredentialErrorCode, string>> =
 const HELP = `Usage:
   autocode-credentials identity
   autocode-credentials list
-  autocode-credentials set --provider windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID [--stdin]
-  autocode-credentials import-env --provider windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID
+  autocode-credentials set --provider windows|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID [--stdin]
+  autocode-credentials import-env --provider windows|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID
 
 Windows writes require --expected-sid, checked before input and again at write time.
 For non-Windows plaintext writes, omit --expected-sid. Linux native setup is not supported.
@@ -160,10 +160,12 @@ function parseCommand(args: readonly string[]): WriteCommand | "identity" | "lis
         flags.set(flag, value)
     }
 
-    const provider = flags.get("--provider")
+    const selectedProvider = flags.get("--provider")
+    const provider = selectedProvider === "windows-credential-manager" ? "windows"
+        : selectedProvider === "plaintext" ? "text" : selectedProvider
     const kind = flags.get("--kind")
     const key = flags.get("--key")
-    if ((provider !== "windows-credential-manager" && provider !== "plaintext")
+    if ((provider !== "windows" && provider !== "text")
         || (kind !== "ssh" && kind !== "db" && kind !== "rest") || key === undefined) {
         throw new CliError("usage")
     }
@@ -437,10 +439,10 @@ async function preflightWrite(
     identity: typeof getWindowsCredentialIdentity,
     output: CredentialsCliOutput,
 ): Promise<void> {
-    if (platform === "win32" || command.provider === "windows-credential-manager") {
+    if (platform === "win32" || command.provider === "windows") {
         output.write(`${CONTEXT_GUIDANCE}\n`)
     }
-    if (command.provider === "windows-credential-manager" && platform !== "win32") {
+    if (command.provider === "windows" && platform !== "win32") {
         throw new CredentialError("unsupported")
     }
     if (platform !== "win32") {
@@ -492,7 +494,7 @@ export async function runCredentialsCli(
         }
 
         await preflightWrite(command, platform, identity, stderr)
-        if (command.provider === "plaintext") stderr.write(`${PLAINTEXT_WARNING}\n`)
+        if (command.provider === "text") stderr.write(`${PLAINTEXT_WARNING}\n`)
         let profile: unknown
         if (command.command === "import-env") {
             profile = importEnvironmentProfile(command, dependencies.env ?? process.env)
@@ -505,7 +507,7 @@ export async function runCredentialsCli(
         const validation = validateCredentialProfile(command.kind, profile)
         if (validation.status !== "found") throw new CredentialError("incomplete")
         const options = { expectedSid: command.expectedSid }
-        if (command.provider === "windows-credential-manager") {
+        if (command.provider === "windows") {
             await (dependencies.writeWindowsProfile ?? writeWindowsProfile)(command.kind, command.id, validation.profile, options)
         } else {
             await (dependencies.writePlaintextProfile ?? writePlaintextProfile)(command.kind, command.id, validation.profile, options)

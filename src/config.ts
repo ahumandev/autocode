@@ -12,7 +12,7 @@ import { DEFAULT_MEMORY_DIRECTORY } from "./utils/memory_directory"
 const MODEL_TIERS = ["cheap", "fast", "operator", "context", "balanced", "smart", "spy"] as const
 const PERMISSION_ACTIONS = ["ask", "allow", "deny"] as const
 const SANDBOX_SYNC_METHODS = ["auto", "overlayfs", "reflink", "copy"] as const
-const DEFAULT_CREDENTIAL_PROVIDER = "auto"
+export const DEFAULT_CREDENTIAL_PROVIDER = "auto"
 const SKILL_CATEGORIES: readonly SkillCategory[] = ["bash", "code", "design", "test"]
 
 export type ModelTier = (typeof MODEL_TIERS)[number]
@@ -26,10 +26,11 @@ export type AutocodeSandboxConfig = {
     distro_expire?: string | number
 }
 export type AutocodeMemoryConfig = { directory: string }
+export type AutocodeSessionConfig = { create_url: string }
 
 export type SkillCategory = "bash" | "code" | "design" | "test"
 export type SkillsConfig = Partial<Record<SkillCategory, string[]>> & { freeze?: boolean }
-const DEFAULT_SKILLS: SkillsConfig = { ...defaultAutocodeConfig.autocode.skills }
+export const DEFAULT_SKILLS: SkillsConfig = { ...defaultAutocodeConfig.autocode.skills }
 
 export type AutocodeConfig = {
     tiers: Partial<Record<ModelTier, TierConfig>>
@@ -38,6 +39,7 @@ export type AutocodeConfig = {
     sandbox: AutocodeSandboxConfig
     skills: SkillsConfig | undefined
     memory: AutocodeMemoryConfig
+    session: AutocodeSessionConfig
     credentials: CredentialPolicy
 }
 export type AutocodeConfigRole = "global" | "worktree" | "intermediate" | "active"
@@ -60,13 +62,6 @@ export type AutocodeConfigTraceEvent = {
     cause?: AutocodeConfigOrigin
     permission?: { resource: string; effect: PermissionAction }
 }
-export type AutocodeTierSource = {
-    file: string
-    tier?: unknown
-    tiers?: unknown
-    model?: unknown
-    variant?: unknown
-}
 export type AutocodeTierResolution = {
     selectedProvider?: string
     selectedProviderOrigin?: AutocodeConfigOrigin
@@ -76,8 +71,8 @@ export type AutocodeConfigDetails = {
     config?: AutocodeConfig
     candidates: AutocodeConfigCandidateDetail[]
     trace: AutocodeConfigTraceEvent[]
-    tierSources: AutocodeTierSource[]
     tierResolution?: AutocodeTierResolution
+    selectableProviders?: Record<string, string[]>
     failure?: { kind: "invalid" | "unreadable"; file: string }
 }
 
@@ -119,27 +114,21 @@ type AutocodeJsoncNew = {
         sandbox?: unknown
         skills?: unknown
         memory?: unknown
+        session?: unknown
     }
     credentials?: unknown
     permissions?: unknown
 }
 
-type AutocodeJsoncLegacy = {
-    autocode?: {
-        model?: Partial<Record<ModelTier, string>>
-        variant?: Partial<Record<ModelTier, string>>
-    }
-}
-
 type ParsedAutocodeConfig = {
     tier?: string
     tiers?: Record<string, unknown>
-    legacyTiers?: Partial<Record<ModelTier, TierConfig>>
     externalDirectories?: ExternalDirectoryRules
     externalDirectoryPermissions?: PermissionRule[]
     sandbox?: AutocodeSandboxConfig
     skills?: SkillsConfig
     memory?: AutocodeMemoryConfig
+    session?: AutocodeSessionConfig
     credentials?: CredentialPolicy
 }
 
@@ -235,6 +224,11 @@ function collectMemoryConfig(value: unknown): AutocodeMemoryConfig | undefined {
     return { directory: value.directory }
 }
 
+function collectSessionConfig(value: unknown): AutocodeSessionConfig | undefined {
+    if (!isRecord(value) || typeof value.create_url !== "string" || !value.create_url.trim()) return undefined
+    return { create_url: value.create_url }
+}
+
 function collectSkills(value: unknown, quiet: boolean = false): SkillsConfig | undefined {
     if (value === undefined) return undefined
     if (!isRecord(value)) {
@@ -290,7 +284,7 @@ function collectCredentialPolicy(value: unknown): CredentialPolicy {
 }
 
 export function validateGlobalCredentialDocument(document: unknown): CredentialPolicy {
-    const root = document as (AutocodeJsoncNew & AutocodeJsoncLegacy) | null | undefined
+    const root = document as AutocodeJsoncNew | null | undefined
     const ac = root?.autocode
     if (isRecord(ac) && Object.hasOwn(ac, "credentials")) {
         throw new Error("autocode: global autocode.jsonc does not support autocode.credentials; move policy to top-level credentials.provider.")
@@ -299,7 +293,7 @@ export function validateGlobalCredentialDocument(document: unknown): CredentialP
 }
 
 function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolean = false, quiet: boolean = false): ParsedAutocodeConfig {
-    let parsed: AutocodeJsoncNew & AutocodeJsoncLegacy
+    let parsed: AutocodeJsoncNew
     try {
         parsed = JSON.parse(stripJsoncComments(raw))
     } catch (err) {
@@ -312,8 +306,9 @@ function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolea
     const sandbox = collectSandboxConfig(ac?.sandbox)
     const skills = collectSkills(ac?.skills, quiet)
     const memory = collectMemoryConfig(ac?.memory)
+    const session = collectSessionConfig(ac?.session)
 
-    if (!ac) return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, credentials }
+    if (!ac) return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
 
     if (isRecord(ac.tiers)) {
         return {
@@ -324,27 +319,16 @@ function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolea
             sandbox,
             skills,
             memory,
+            session,
             credentials,
         }
     }
 
     if (typeof ac.tier === "string") {
-        return { tier: ac.tier, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, credentials }
+        return { tier: ac.tier, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
     }
 
-    // legacy shape: autocode.model.<tier> + optional autocode.variant.<tier>
-    if (ac.model) {
-        const result: Partial<Record<ModelTier, TierConfig>> = {}
-        for (const tier of MODEL_TIERS) {
-            const model = ac.model[tier]
-            if (model !== undefined) {
-                result[tier] = { model, variant: ac.variant?.[tier] }
-            }
-        }
-        return { legacyTiers: result, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, credentials }
-    }
-
-    return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, credentials }
+    return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
 }
 
 function addCandidate(candidates: string[], path: string): void {
@@ -534,7 +518,6 @@ async function resolveAutocodeConfig(
     const groups = configCandidateGroups(worktree, directory)
     const candidates: AutocodeConfigCandidateDetail[] = []
     const trace: AutocodeConfigTraceEvent[] = []
-    const tierSources: AutocodeTierSource[] = []
     let failure: AutocodeConfigDetails["failure"]
 
     // global defaults
@@ -552,7 +535,20 @@ async function resolveAutocodeConfig(
     let sandbox: AutocodeSandboxConfig = {}
     let skills: SkillsConfig | undefined
     let memory: AutocodeMemoryConfig = { directory: DEFAULT_MEMORY_DIRECTORY }
+    let session: AutocodeSessionConfig = { ...defaultAutocodeConfig.autocode.session }
     let credentials: CredentialPolicy = { provider: DEFAULT_CREDENTIAL_PROVIDER }
+    const selectableProviders: Record<string, string[]> = Object.create(null) as Record<string, string[]>
+    const hasModel = (mapping: Partial<Record<ModelTier, TierConfig>>): boolean => MODEL_TIERS.some((tier): boolean => {
+        const model = mapping[tier]?.model
+        if (typeof model !== "string") return false
+        const separator = model.indexOf("/")
+        return separator > 0 && !!model.slice(0, separator).trim() && !!model.slice(separator + 1).trim()
+    })
+    const captureSelectableProviders = (file: string): void => {
+        selectableProviders[resolve(file)] = Object.entries(providerTiers)
+            .filter(([, mapping]): boolean => hasModel(mapping))
+            .map(([name]): string => name)
+    }
     const providerOrigins: ProviderOrigins = Object.create(null) as ProviderOrigins
     const origin = (file: string, ...path: (string | number)[]): AutocodeConfigOrigin => ({ file: resolve(file), path })
     let synthetic = false
@@ -578,7 +574,10 @@ async function resolveAutocodeConfig(
         } else {
             config = readFirstConfig(fs, group.paths)
         }
-        if (!config) continue
+        if (!config) {
+            if (detailed && group.editable) captureSelectableProviders(group.editable.path)
+            continue
+        }
         let document: unknown
         let documentParsed = false
         let parsed: ParsedAutocodeConfig
@@ -599,15 +598,6 @@ async function resolveAutocodeConfig(
         // Provider definitions merge field-wise; selecting one replaces each defined tier.
         const doc = isRecord(document) ? document : undefined
         const ac = isRecord(doc?.autocode) ? doc.autocode : undefined
-        if (detailed && !synthetic && ac && ["tier", "tiers", "model", "variant"].some((key) => Object.hasOwn(ac, key))) {
-            tierSources.push({
-                file: resolve(config.path),
-                ...(Object.hasOwn(ac, "tier") ? { tier: ac.tier } : {}),
-                ...(Object.hasOwn(ac, "tiers") ? { tiers: ac.tiers } : {}),
-                ...(Object.hasOwn(ac, "model") ? { model: ac.model } : {}),
-                ...(Object.hasOwn(ac, "variant") ? { variant: ac.variant } : {}),
-            })
-        }
         if (parsed.credentials) {
             credentials = parsed.credentials
             if (isRecord(doc?.credentials) && Object.hasOwn(doc.credentials, "provider")) {
@@ -699,25 +689,11 @@ async function resolveAutocodeConfig(
             memory = { ...memory, ...parsed.memory }
             record(["memory", "directory"], "set", origin(config.path, "autocode", "memory", "directory"))
         }
-        if (parsed.legacyTiers) {
-            tiers = mergeTiers(tiers, parsed.legacyTiers)
-            for (const tier of MODEL_TIERS) {
-                if (!parsed.legacyTiers[tier]) {
-                    if (isRecord(ac?.variant) && Object.hasOwn(ac.variant, tier)) record(["tiers", tier, "variant"], "ignored", origin(config.path, "autocode", "variant", tier))
-                    continue
-                }
-                record(["tiers", tier, "model"], "set", origin(config.path, "autocode", "model", tier))
-                const hasVariant = isRecord(ac?.variant) && Object.hasOwn(ac.variant, tier)
-                record(["tiers", tier, "variant"], hasVariant ? "set" : "clear", hasVariant ? origin(config.path, "autocode", "variant", tier) : undefined, origin(config.path, "autocode", "model", tier))
-            }
-        } else if (ac) {
-            for (const field of ["model", "variant"] as const) {
-                if (!isRecord(ac[field])) continue
-                for (const tier of MODEL_TIERS) {
-                    if (Object.hasOwn(ac[field], tier)) record(["tiers", tier, field], "ignored", origin(config.path, "autocode", field, tier))
-                }
-            }
+        if (parsed.session) {
+            session = { ...session, ...parsed.session }
+            record(["session", "create_url"], "set", origin(config.path, "autocode", "session", "create_url"))
         }
+        if (detailed && group.editable) captureSelectableProviders(group.editable.path)
     }
 
     // Idempotent skill seeding: ONLY creates the `autocode.skills` key when ALL of the
@@ -765,11 +741,11 @@ async function resolveAutocodeConfig(
 
     return {
         ...(failure ? { failure } : {
-            config: { tiers, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, credentials },
+            config: { tiers, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials },
             ...(detailed ? { tierResolution: { selectedProvider, selectedProviderOrigin, providerTiers } } : {}),
         }),
         candidates,
         trace,
-        tierSources,
+        ...(detailed ? { selectableProviders } : {}),
     }
 }

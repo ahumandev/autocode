@@ -79,7 +79,7 @@ function createFakeCredentialResolver(options: { profile: RestCredentialProfile 
     const calls: Array<{ kind: CredentialKind, id: string }> = []
     const profiles: { [K in CredentialKind]?: ResolvedCredentialProfile<K> } = {}
     if ("profile" in options) {
-        profiles.rest = { kind: "rest", provider: "plaintext", profile: options.profile }
+        profiles.rest = { kind: "rest", provider: "text", profile: options.profile }
     }
     const resolver: CredentialResolver = {
         async resolve<K extends CredentialKind>(kind: K, id: string): Promise<ResolvedCredentialProfile<K>> {

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from "node:crypto"
+import { createHash, randomBytes, randomUUID } from "node:crypto"
 import { constants, type BigIntStats } from "node:fs"
 import { lstat, mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises"
 import { posix, win32 } from "node:path"
@@ -16,9 +16,11 @@ import {
     type PlaintextCredentialStore,
     type PlaintextCredentialStoreReadResult,
 } from "./plaintext"
-import { CredentialError, type CredentialKind } from "./types"
+import { CredentialError, type CredentialKind, type CredentialProvider, type CredentialReadResult } from "./types"
 import { validateCredentialProfile } from "./validation"
 import { readSecureWindowsFile, writeSecureWindowsFile, type SecureWindowsFileReadResult } from "./windows-files"
+import { runWindowsCredentialOperation } from "./windows-process"
+import type { WindowsProfilePin } from "./windows"
 
 export const PLAINTEXT_PROVISION_LOCK_FILENAME = ".profiles.lock"
 export const PLAINTEXT_PROVISION_INITIALIZER_PREFIX = ".i"
@@ -417,6 +419,89 @@ function assertUnambiguousJson(contents: string): void {
         if (node.children !== undefined) {
             for (const child of node.children) pending.push(child)
         }
+    }
+}
+
+const windowsPlaintextSnapshots = new WeakMap<CredentialProvider, {
+    path: string
+    pin: Readonly<WindowsProfilePin>
+    stamp: string
+    store: PlaintextCredentialStore
+}>()
+
+export async function createPinnedWindowsPlaintextProvider(pin: Readonly<WindowsProfilePin>): Promise<CredentialProvider> {
+    const snapshotPin = { sid: pin.sid, authenticationId: pin.authenticationId }
+    const storePath = await resolvePlaintextCredentialStorePath({ expectedSid: snapshotPin.sid })
+    const response = await runWindowsCredentialOperation({
+        operation: "profile-file-read", path: storePath, authenticationId: snapshotPin.authenticationId,
+    }, { expectedSid: snapshotPin.sid })
+    let stamp = "missing"
+    let store: PlaintextCredentialStore = { version: 1, profiles: Object.create(null) }
+    if (response.status === "missing") {
+        if (response.nativeCode !== 2) throw new CredentialError("failed")
+    } else {
+        if (response.status !== "ok" || typeof response.payload !== "string" || typeof response.stamp !== "string"
+            || /^[0-9A-F]{64}$/.exec(response.stamp)?.[0] !== response.stamp
+            || response.payload.length > Math.ceil(MAX_PLAINTEXT_STORE_BYTES / 3) * 4
+            || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(response.payload)) {
+            throw new CredentialError("failed")
+        }
+        const bytes = Buffer.from(response.payload, "base64")
+        try {
+            if (bytes.length > MAX_PLAINTEXT_STORE_BYTES || bytes.toString("base64") !== response.payload
+                || createHash("sha256").update(bytes).digest("hex").toUpperCase() !== response.stamp) {
+                throw new CredentialError("failed")
+            }
+            const contents = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+            assertUnambiguousJson(contents)
+            store = parsePlaintextCredentialStore(contents)
+            stamp = response.stamp
+        } finally {
+            bytes.fill(0)
+        }
+    }
+    const provider: CredentialProvider = {
+        async read(kind: CredentialKind, id: string): Promise<CredentialReadResult> {
+            const profiles = store.profiles[kind]
+            return profiles !== undefined && Object.hasOwn(profiles, id)
+                ? { status: "found", profile: profiles[id] } : { status: "missing" }
+        },
+        async enumerate(kind: CredentialKind): Promise<string[]> {
+            return Object.keys(store.profiles[kind] ?? {})
+        },
+    }
+    windowsPlaintextSnapshots.set(provider, { path: storePath, pin: snapshotPin, stamp, store })
+    return provider
+}
+
+export async function writePinnedWindowsPlaintextProfile(
+    provider: CredentialProvider, kind: CredentialKind, id: string, profile: unknown,
+    guard: PlaintextProfileWriteGuard, pin: Readonly<WindowsProfilePin>,
+): Promise<void> {
+    const snapshot = windowsPlaintextSnapshots.get(provider)
+    if (snapshot === undefined || snapshot.pin.sid !== pin.sid || snapshot.pin.authenticationId !== pin.authenticationId) {
+        throw new CredentialError("denied")
+    }
+    const normalizedId = normalizeProfileId(kind, id)
+    const prepared = preparePlaintextGuard(kind, normalizedId, guard)
+    if (prepared === undefined) throw new CredentialError("invalid")
+    const validation = validateCredentialProfile(kind, profile)
+    if (validation.status !== "found") throw new CredentialError("incomplete")
+    const store = parsePlaintextCredentialStore(serializePlaintextCredentialStore(snapshot.store))
+    const profiles: Record<string, unknown> = store.profiles[kind] ?? Object.create(null)
+    checkPlaintextGuard(kind, normalizedId, profiles, prepared)
+    profiles[normalizedId] = validation.profile
+    Object.defineProperty(store.profiles, kind, { value: profiles, enumerable: true, writable: true, configurable: true })
+    const bytes = Buffer.from(serializePlaintextCredentialStore(store), "utf8")
+    try {
+        if (await resolvePlaintextCredentialStorePath({ expectedSid: pin.sid }) !== snapshot.path) throw new CredentialError("denied")
+        const response = await runWindowsCredentialOperation({
+            operation: "profile-file-write", path: snapshot.path, authenticationId: pin.authenticationId,
+            expectedStamp: snapshot.stamp, payload: bytes.toString("base64"),
+        }, { expectedSid: pin.sid })
+        if (response.status !== "ok") throw new CredentialError("failed")
+    } finally {
+        bytes.fill(0)
     }
 }
 

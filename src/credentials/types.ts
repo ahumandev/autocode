@@ -1,7 +1,7 @@
 export const CREDENTIAL_PROVIDER_NAMES = [
-    "windows-credential-manager",
-    "linux-secret-service",
-    "plaintext",
+    "text",
+    "windows",
+    "linux",
 ] as const
 
 export const CREDENTIAL_PROVIDER_POLICIES = ["auto", ...CREDENTIAL_PROVIDER_NAMES] as const

@@ -69,7 +69,6 @@ Immediately ABORT your flow and advise user what failed as follow:
     - list prior actions as bullet points (80 words max per point)
     - mention exact error that caused this failure
     - use markdown code blocks where appropriate to format logs/output/config 
-    - use emojis to make user attend to important info
 `): string {
     return createErrorResponse(failedAction, error, instruction)
 }

@@ -59,7 +59,7 @@ class FakeCredentialResolver implements CredentialResolver {
         if (kind !== "ssh") throw new Error("Expected SSH credentials")
         if (this.error !== undefined) throw this.error
         if (id !== this.id) throw new Error("Unknown SSH profile")
-        return { kind: "ssh", provider: "plaintext", profile: this.profile } as ResolvedCredentialProfile<K>
+        return { kind: "ssh", provider: "text", profile: this.profile } as ResolvedCredentialProfile<K>
     }
 }
 

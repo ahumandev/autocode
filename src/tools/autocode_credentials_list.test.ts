@@ -20,8 +20,8 @@ function createProfileResolver(profiles: Record<CredentialKind, Record<string, u
         enumerate: mock(async (kind: CredentialKind): Promise<string[]> => Object.keys(profiles[kind])),
     }
     const resolver = createCredentialResolver({
-        providers: { plaintext: provider },
-        provider: "plaintext",
+        providers: { text: provider },
+        provider: "text",
         platform: "darwin",
         warn: (): void => {},
     })
@@ -76,8 +76,8 @@ describe("autocode_credentials_list", (): void => {
     })
 
     test.each([
-        ["win32", "windows-credential-manager"],
-        ["linux", "linux-secret-service"],
+        ["win32", "windows"],
+        ["linux", "linux"],
     ] as const)("reports %s provider enumeration overflow as incomplete coverage", async (platform, providerName): Promise<void> => {
         const overflowingProvider: CredentialProvider = {
             read: mock(async (): Promise<CredentialReadResult> => ({ status: "missing" })),
@@ -89,13 +89,13 @@ describe("autocode_credentials_list", (): void => {
         }
         const providers: Partial<Record<CredentialProviderName, CredentialProvider>> = {
             [providerName]: overflowingProvider,
-            plaintext: plaintextProvider,
+            text: plaintextProvider,
         }
         const resolver = createCredentialResolver({ providers, platform, provider: "auto" })
 
         const result = await createAutocodeCredentialsListTool(resolver).execute({}, createToolContext()) as string
 
-        expect(result).toBe(`Provider coverage incomplete: ${providerName}`)
+        expect(result).toBe(`Provider coverage incomplete: ${providerName === "windows" ? "windows-credential-manager" : "linux-secret-service"}`)
         expect(overflowingProvider.enumerate).toHaveBeenCalledTimes(3)
     })
 

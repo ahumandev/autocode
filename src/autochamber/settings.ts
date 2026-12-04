@@ -5,6 +5,8 @@ import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep }
 import { types } from "node:util"
 import { getNodeValue, parseTree, type Node, type ParseError } from "jsonc-parser/lib/esm/main.js"
 import {
+    DEFAULT_CREDENTIAL_PROVIDER,
+    DEFAULT_SKILLS,
     enumerateAutocodeConfigCandidates,
     loadAutocodeConfigDetails,
     validateGlobalCredentialDocument,
@@ -14,11 +16,13 @@ import {
     type AutocodeConfigDetails,
     type AutocodeConfigOrigin,
     type AutocodeConfigRole,
-    type AutocodeConfigTraceEvent,
+    type SandboxSyncMethod,
     type PermissionAction,
 } from "../config"
-import { isCredentialProviderPolicy } from "../credentials/types"
+import { isCredentialProviderPolicy, type CredentialPolicy } from "../credentials/types"
 import { createJsoncDocumentEditor, findUniqueJsoncNode, removeJsoncNodePreservingComments } from "../tools/config/json"
+import { DEFAULT_MEMORY_DIRECTORY } from "../utils/memory_directory"
+import { DEFAULT_SANDBOX_COPY_EXPIRY_MS, DEFAULT_SANDBOX_SYNC_METHOD, defaultSandboxExpiry, sandboxCachePathDefaultHint } from "../utils/sandbox_defaults"
 
 export type SettingsContext = AutocodeConfigContext
 export type SettingsScalar = string | number | boolean
@@ -27,6 +31,8 @@ export type SettingsErrorCode = "invalid_request" | "invalid_config" | "conflict
 export type SettingsPatch =
     | { op: "set"; path: string[]; value: SettingsScalar }
     | { op: "remove"; path: string[] }
+    | { op: "create-provider"; name: string }
+    | { op: "delete-provider"; name: string }
     | { op: "insert-rule"; index?: number; resource: string; effect: PermissionAction }
     | { op: "update-rule"; index: number; resource?: string; effect?: PermissionAction }
     | { op: "remove-rule"; index: number }
@@ -46,7 +52,6 @@ export type SettingsOrigin = {
 export type SettingsValue = {
     path: string[]
     value: SettingsScalar
-    legacy?: "used" | "overridden" | "ignored" | "unresolved"
 }
 
 export type SettingsExternalDirectoryRule = {
@@ -65,6 +70,9 @@ export type SettingsScope = {
     values: SettingsValue[]
     externalDirectory: SettingsExternalDirectoryRule[]
     permissionCount: number
+    selectableProviders?: string[]
+    rawProviders?: string[]
+    invalidPaths?: string[][]
 }
 
 export type SettingsEffectiveValue = {
@@ -84,6 +92,14 @@ export type SettingsEffectiveExternalDirectoryRule = {
 
 export type SettingsSnapshot = {
     scopes: SettingsScope[]
+    defaults?: {
+        syncMethod?: SandboxSyncMethod
+        skillsFreeze?: boolean
+        memoryDirectory?: string
+        credentialsProvider?: CredentialPolicy["provider"]
+        distroCachePathHint?: string
+        distroExpireByMethod?: { copy: number; otherwise: number | null }
+    }
     effective: {
         values: SettingsEffectiveValue[]
         externalDirectory: SettingsEffectiveExternalDirectoryRule[]
@@ -139,7 +155,9 @@ function property(value: unknown, key: string): unknown {
 }
 
 function safeProvider(value: string): boolean {
-    return !DANGEROUS_SEGMENTS.has(value) && !TIERS.some((tier): boolean => tier === value)
+    return !!value.trim() && value.length <= 256 && !value.includes("\0")
+        && !/,(?=\s*[}\]])/.test(JSON.stringify(value))
+        && !DANGEROUS_SEGMENTS.has(value) && !TIERS.some((tier): boolean => tier === value)
 }
 
 function scalar(value: unknown): value is SettingsScalar {
@@ -160,22 +178,7 @@ function samePath(left: readonly (string | number)[], right: readonly (string | 
     return left.length === right.length && left.every((part, index): boolean => part === right[index])
 }
 
-function legacyStatus(file: string, path: string[], trace: AutocodeConfigTraceEvent[], resolved: boolean): NonNullable<SettingsValue["legacy"]> {
-    let matching = -1
-    for (let index = 0; index < trace.length; index++) {
-        const origin = trace[index].origin
-        if (origin && normalizedFile(origin.file) === normalizedFile(file) && samePath(origin.path, path)) matching = index
-    }
-    if (matching < 0) return "unresolved"
-    const event = trace[matching]
-    if (event.action === "ignored") return "ignored"
-    if (!resolved) return "unresolved"
-    const superseded = trace.slice(matching + 1).some((later): boolean =>
-        samePath(later.target, event.target) && (later.action === "set" || later.action === "replace" || later.action === "clear"))
-    return superseded ? "overridden" : "used"
-}
-
-function rawValues(candidate: AutocodeConfigCandidateDetail, trace: AutocodeConfigTraceEvent[], resolved: boolean): SettingsValue[] {
+function rawValues(candidate: AutocodeConfigCandidateDetail): SettingsValue[] {
     if (candidate.state === "missing" || candidate.state === "unreadable") return []
     const root = "document" in candidate ? candidate.document : undefined
     const ac = property(root, "autocode")
@@ -200,12 +203,6 @@ function rawValues(candidate: AutocodeConfigCandidateDetail, trace: AutocodeConf
                 }
             }
         }
-    }
-    for (const field of FIELDS) for (const tier of TIERS) {
-        const value = property(property(ac, field), tier)
-        if (typeof value !== "string") continue
-        const path = ["autocode", field, tier]
-        values.push({ path, value, legacy: legacyStatus(candidate.path, path, trace, resolved) })
     }
     const sandbox = property(ac, "sandbox")
     const sync = property(sandbox, "sync_method")
@@ -235,10 +232,26 @@ function rawValues(candidate: AutocodeConfigCandidateDetail, trace: AutocodeConf
     return values
 }
 
-function scopeProjection(candidate: AutocodeConfigCandidateDetail, trace: AutocodeConfigTraceEvent[], resolved: boolean): SettingsScope {
+function scopeProjection(candidate: AutocodeConfigCandidateDetail): SettingsScope {
     const document = candidate.state === "valid" || candidate.state === "invalid" ? candidate.document : undefined
     const permissions = property(document, "permissions")
     const externalDirectory: SettingsExternalDirectoryRule[] = []
+    const invalidPaths: string[][] = []
+    const validate = (path: string[], valid: (value: unknown) => boolean): void => {
+        let current: unknown = document
+        for (const segment of path) {
+            if (!record(current) || !Object.hasOwn(current, segment)) return
+            current = current[segment]
+        }
+        if (!valid(current)) invalidPaths.push(path)
+    }
+    validate(["autocode", "sandbox", "sync_method"], (value): boolean =>
+        value === "auto" || value === "overlayfs" || value === "reflink" || value === "copy")
+    validate(["autocode", "sandbox", "distro", "cache_path"], (value): boolean => typeof value === "string")
+    validate(["autocode", "sandbox", "distro", "expire"], (value): boolean =>
+        typeof value === "string" || (typeof value === "number" && Number.isFinite(value)))
+    validate(["autocode", "skills", "freeze"], (value): boolean => typeof value === "boolean")
+    validate(["autocode", "memory", "directory"], (value): boolean => typeof value === "string" && !!value.trim())
     if (Array.isArray(permissions)) permissions.forEach((rule: unknown, index: number): void => {
         if (externalRule(rule)) externalDirectory.push({ index, resource: rule.resource, effect: rule.effect })
     })
@@ -250,9 +263,13 @@ function scopeProjection(candidate: AutocodeConfigCandidateDetail, trace: Autoco
         state: candidate.state,
         revision: candidate.state === "unreadable" ? null
             : settingsRevision(candidate.path, "bytes" in candidate ? candidate.bytes : null),
-        values: rawValues(candidate, trace, resolved),
+        values: rawValues(candidate),
         externalDirectory,
         permissionCount: Array.isArray(permissions) ? permissions.length : 0,
+        rawProviders: Object.entries(record(property(property(document, "autocode"), "tiers"))
+            ? property(property(document, "autocode"), "tiers") as Record<string, unknown> : {})
+            .filter(([name, value]): boolean => safeProvider(name) && record(value)).map(([name]): string => name),
+        invalidPaths,
     }
 }
 
@@ -284,7 +301,6 @@ function effectiveValues(details: AutocodeConfigDetails, scopes: SettingsScope[]
     const config = details.config
     if (!config) return []
     const values = new Map<string, SettingsEffectiveValue>()
-    const applied = new Set<string>()
     const cleared = new Set<string>()
     for (const event of details.trace) {
         const path = canonicalTarget(event.target)
@@ -295,7 +311,6 @@ function effectiveValues(details: AutocodeConfigDetails, scopes: SettingsScope[]
         current.source = event.origin ? origin(event.origin, scopes) : null
         if (event.cause) current.cause = origin(event.cause, scopes)
         else delete current.cause
-        if (event.action === "set" || event.action === "replace") applied.add(key)
         if (event.action === "clear") cleared.add(key)
         else cleared.delete(key)
         values.set(key, current)
@@ -326,7 +341,7 @@ function effectiveValues(details: AutocodeConfigDetails, scopes: SettingsScope[]
     set(["autocode", "memory", "directory"], config.memory.directory)
     set(["credentials", "provider"], config.credentials.provider)
     return [...values.entries()]
-        .filter(([key, value]): boolean => value.value !== null || (applied.has(key) && cleared.has(key)))
+        .filter(([key, value]): boolean => value.value !== null || cleared.has(key))
         .map(([, value]): SettingsEffectiveValue => value)
 }
 
@@ -355,7 +370,9 @@ export async function readSettings(context: SettingsContext): Promise<SettingsSn
             if (existing) {
                 for (const role of candidate.roles) if (!existing.roles.includes(role)) existing.roles.push(role)
             } else {
-                const scope = scopeProjection(candidate, details.trace, details.failure === undefined)
+                const scope = scopeProjection(candidate)
+                scope.selectableProviders = (details.selectableProviders?.[resolve(candidate.path)] ?? [])
+                    .filter((name): boolean => !!name.trim() && name.length <= MAX_SEGMENT && !name.includes("\0") && safeProvider(name))
                 scopes.push(scope)
                 byFile.set(key, scope)
             }
@@ -366,6 +383,17 @@ export async function readSettings(context: SettingsContext): Promise<SettingsSn
             : unreadable ? { code: "unreadable" as const, file: unreadable.file } : undefined
         return {
             scopes,
+            defaults: {
+                syncMethod: DEFAULT_SANDBOX_SYNC_METHOD,
+                memoryDirectory: DEFAULT_MEMORY_DIRECTORY,
+                credentialsProvider: DEFAULT_CREDENTIAL_PROVIDER,
+                distroCachePathHint: sandboxCachePathDefaultHint(),
+                distroExpireByMethod: { copy: DEFAULT_SANDBOX_COPY_EXPIRY_MS, otherwise: defaultSandboxExpiry("reflink") ?? null },
+                ...(!details.failure && (details.candidates.some((candidate): boolean => candidate.roles.includes("global") && candidate.state === "missing")
+                    || details.trace.some((event): boolean => samePath(event.target, ["skills", "freeze"])
+                        && !event.origin && !!event.cause && samePath(event.cause.path, ["autocode", "skills"])))
+                    && DEFAULT_SKILLS.freeze !== undefined ? { skillsFreeze: DEFAULT_SKILLS.freeze } : {}),
+            },
             effective: details.config ? {
                 values: effectiveValues(details, scopes),
                 externalDirectory: effectivePermissions(details, scopes),
@@ -447,7 +475,6 @@ function allowedLeaf(path: string[], global: boolean): boolean {
         || samePath(path, ["autocode", "sandbox", "distro", "expire"])
         || samePath(path, ["autocode", "skills", "freeze"]) || samePath(path, ["autocode", "memory", "directory"])) return true
     if (path[0] !== "autocode") return false
-    if (path.length === 3 && field(path[1]) && tier(path[2])) return true
     if (path[1] !== "tiers") return false
     if (path.length === 4) return tier(path[2]) && field(path[3])
     return path.length === 5 && safeProvider(path[2]) && tier(path[3]) && field(path[4])
@@ -468,7 +495,7 @@ function allowedValue(path: string[], value: unknown): value is SettingsScalar {
 }
 
 function parsePatch(value: unknown): SettingsPatch {
-    const source = inputObject(value, ["op", "path", "value", "index", "resource", "effect"])
+    const source = inputObject(value, ["op", "path", "value", "index", "resource", "effect", "name"])
     if (source.op === "set" || source.op === "remove") {
         const expected = source.op === "set" ? ["op", "path", "value"] : ["op", "path"]
         if (Object.keys(source).some((key): boolean => !expected.includes(key))) return invalidRequest()
@@ -497,6 +524,12 @@ function parsePatch(value: unknown): SettingsPatch {
     }
     if (source.op === "remove-rule" && Object.keys(source).every((key): boolean => key === "op" || key === "index")
         && indexValue(source.index)) return { op: "remove-rule", index: source.index }
+    if ((source.op === "create-provider" || source.op === "delete-provider")
+        && Object.keys(source).every((key): boolean => key === "op" || key === "name")
+        && typeof source.name === "string" && safeProvider(source.name)) {
+        return source.op === "create-provider"
+            ? { op: "create-provider", name: source.name } : { op: "delete-provider", name: source.name }
+    }
     return invalidRequest()
 }
 
@@ -537,7 +570,7 @@ function checkedNode(root: Node, path: readonly (string | number)[]): Node | und
 }
 
 function checkProviderPath(raw: string, path: string[]): void {
-    if (path.length !== 5 || path[0] !== "autocode" || path[1] !== "tiers") return
+    if ((path.length !== 3 && path.length !== 5) || path[0] !== "autocode" || path[1] !== "tiers") return
     const provider = path[2]
     if (/,(?=\s*[}\]])/.test(JSON.stringify(provider))) invalidRequest()
     const tiers = checkedNode(tree(raw), ["autocode", "tiers"])
@@ -640,6 +673,23 @@ function editDocument(raw: string, patches: SettingsPatch[], global: boolean): s
                 if (!allowedValue(patch.path, patch.value)) return invalidRequest()
                 raw = setNode(raw, patch.path, patch.value)
             } else raw = removeNode(raw, patch.path)
+        } else if (patch.op === "create-provider" || patch.op === "delete-provider") {
+            const path = ["autocode", "tiers", patch.name]
+            checkProviderPath(raw, path)
+            const root = tree(raw)
+            const existing = checkedNode(root, path)
+            if (patch.op === "create-provider") {
+                if (existing) return invalidRequest()
+                raw = createNode(raw, path, {})
+                if (checkedNode(tree(raw), path)?.type !== "object") throw new SettingsError("invalid_config")
+                raw = setNode(raw, ["autocode", "tier"], patch.name)
+            } else {
+                if (!existing || existing.type !== "object") return invalidRequest()
+                const selector = checkedNode(root, ["autocode", "tier"])
+                if (selector && selector.type !== "string") throw new SettingsError("invalid_config")
+                raw = removeJsoncNodePreservingComments(raw, path)
+                if (selector?.value === patch.name) raw = removeNode(raw, ["autocode", "tier"])
+            }
         } else raw = editRule(raw, patch)
         tree(raw)
     }

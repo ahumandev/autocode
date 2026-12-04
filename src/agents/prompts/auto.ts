@@ -40,6 +40,7 @@ ${implementationDefinitions}
 
 1. Extract or derive PROBLEMS, IMPACT, EXPECTATIONS, REQUIREMENTS, CRITERIA, RISKS, CONSTRAINTS from INSTRUCTIONS and PROPOSAL form INSTRUCTIONS:
     - Unable to extract PROBLEM? Call \`autocode_session_create\` with \`agent\`=\`design\` with prompt that include all understood facts and ask for clarity.
+      On success, include the exact Markdown link from the tool response's \`message\` in your response; never reconstruct the URL from the session ID or append a path.
     - Unable to derive CRITERIA? Call \`auto-design\` via \`subagent\` to design plan that solve PROBLEM.
 2. Call subagents via \`subagent\` to inspect known RISKS and convert RISKS to CONSTRAINTS if evidence confirms.
 3. Plan tasks according to "Task Planning Rules" section.

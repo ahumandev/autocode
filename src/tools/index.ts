@@ -112,7 +112,7 @@ export function createTools(
         autocode_script_project: createAutocodeScriptProjectTool(client),
         autocode_script_run: createAutocodeScriptRunTool(client),
         autocode_script_service: createAutocodeScriptServiceTool(client, {}, undefined, runtime?.managedScriptLifecycle),
-        autocode_session_create: createAutocodeSessionCreateTool(client, runtime?.restartCoordinator, runtime?.serverUrl, runtime?.getServerUrl, runtime?.getWebUrl),
+        autocode_session_create: createAutocodeSessionCreateTool(client, runtime?.restartCoordinator),
         autocode_ssh_command: createAutocodeSshCommandTool({ credentialResolver }),
         autocode_ssh_config_edit: createAutocodeSshConfigEditTool({ credentialResolver }),
         autocode_ssh_config_read: createAutocodeSshConfigReadTool({ credentialResolver }),

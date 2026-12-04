@@ -103,6 +103,17 @@ describe("commands", () => {
         }
     })
 
+    test("handoff commands reuse the session tool's exact link", () => {
+        const commandsWithSpy = createCommands(createPlatformCapabilities("linux"), true)
+        for (const commandName of ["new-advise", "new-assist", "new-auto", "new-design", "new-fix", "new-spy"] as const) {
+            const template = commandsWithSpy[commandName]?.template ?? ""
+            expect(template).toContain("include the exact Markdown link from the tool response's `message`")
+            expect(template).toContain("never reconstruct the URL from the session ID or append a path")
+            expect(template).not.toContain("http://")
+            expect(template).not.toContain("https://")
+        }
+    })
+
     test("every explicit command target resolves in the current agent registry", () => {
         const agents = buildAgents(createPlatformCapabilities("linux"), {}, { platform: "linux", env: {}, bwrapUsable: true }, { balanced: {}, smart: {}, spy: {} })
         const targets = Object.entries(commands)

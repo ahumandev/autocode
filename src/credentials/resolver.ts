@@ -1,6 +1,5 @@
 import { normalizeCredentialId as normalizeCredentialKey } from "./lookup"
 import {
-    CREDENTIAL_PROVIDER_NAMES,
     CredentialError,
     PLAINTEXT_CREDENTIAL_WARNING,
     isCredentialProviderPolicy,
@@ -15,7 +14,9 @@ import {
 } from "./types"
 import { validateCredentialProfile } from "./validation"
 
-const [WINDOWS_PROVIDER, LINUX_PROVIDER, PLAINTEXT_PROVIDER] = CREDENTIAL_PROVIDER_NAMES
+const WINDOWS_PROVIDER = "windows"
+const LINUX_PROVIDER = "linux"
+const PLAINTEXT_PROVIDER = "text"
 const AUTO_PROVIDER_POLICY = "auto"
 
 function normalizeCredentialId(kind: CredentialKind, id: string): string {

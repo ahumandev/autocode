@@ -8,6 +8,7 @@
     <script defer src="./main.js"></script>
   </head>
   <body>
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
     <a class="skip-link" href="#autocode-main">Skip to main content</a>
     <header class="page-header">
       <div class="page-shell stack">
@@ -15,24 +16,44 @@
           <h1>AutoCode settings</h1>
           <p class="muted">Manage settings and masked profiles in AutoChamber.</p>
         </div>
-        <nav aria-label="Settings navigation">
-          <a href="#settings">Settings</a>
-          <a href="#profiles">Profiles</a>
-        </nav>
       </div>
     </header>
     <main id="autocode-main" class="page-shell stack" tabindex="-1">
-      <section id="settings" class="panel stack" aria-labelledby="settings-heading">
-        <h2 id="settings-heading">Settings</h2>
-        <div id="settings-root" role="group" aria-labelledby="settings-heading">
+      <header id="status-header" class="stack" aria-label="Status and scope">
+        <div id="settings-root">
           <p class="notice">Bridge not connected. No saved settings are exposed.</p>
         </div>
+        <p id="profiles-refresh-status" class="status" role="status" aria-live="polite" aria-label="Profiles refresh status"></p>
+      </header>
+      <div id="panel-tabs" class="tabs" role="tablist" aria-label="AutoCode sections">
+        <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="true" tabindex="0"><span aria-hidden="true">⚙️</span> Settings</button>
+        <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false" tabindex="-1"><span aria-hidden="true">🧠</span> Model profiles</button>
+        <button type="button" role="tab" id="tab-credentials" aria-controls="panel-credentials" aria-selected="false" tabindex="-1"><span aria-hidden="true">🔑</span> Credentials</button>
+        <button type="button" role="tab" id="tab-permissions" aria-controls="panel-permissions" aria-selected="false" tabindex="-1"><span aria-hidden="true">🛡️</span> Permissions</button>
+      </div>
+      <section id="panel-settings" class="panel stack" role="tabpanel" aria-labelledby="tab-settings" tabindex="0">
+        <h2>Settings</h2>
+        <div id="settings-content" class="stack"></div>
       </section>
-      <section id="profiles" class="panel stack" aria-labelledby="profiles-heading">
-        <h2 id="profiles-heading">Profiles</h2>
-        <div id="profiles-root" role="group" aria-labelledby="profiles-heading">
-          <p class="notice">Bridge not connected. No saved profiles are exposed.</p>
-        </div>
+      <section id="panel-models" class="panel stack" role="tabpanel" aria-labelledby="tab-models" tabindex="0" hidden>
+        <h2>Model profiles</h2>
+        <div id="models-content" class="stack"></div>
+      </section>
+      <section id="panel-credentials" class="panel stack" role="tabpanel" aria-labelledby="tab-credentials" tabindex="0" hidden>
+        <h2>Credentials</h2>
+        <div id="credentials-content" class="stack"></div>
+        <div id="profile-create-actions" class="actions"></div>
+        <p id="profiles-read-only" class="notice" hidden>Applied Settings is read-only. Credential profiles still use the active directory.</p>
+        <fieldset id="profiles-scope" class="profiles-scope">
+          <legend>Credential profiles</legend>
+          <div id="profiles-root">
+            <p class="notice">Bridge not connected. No saved profiles are exposed.</p>
+          </div>
+        </fieldset>
+      </section>
+      <section id="panel-permissions" class="panel stack" role="tabpanel" aria-labelledby="tab-permissions" tabindex="0" hidden>
+        <h2>Permissions</h2>
+        <div id="permissions-content" class="stack"></div>
       </section>
     </main>
   </body>

@@ -199,7 +199,7 @@ describe("runtime credential resolver on Windows", (): void => {
             forbidIo(true)
             const { createRuntimeCredentialResolver } = await import(runtimePath)
             const warnings = []
-            for (const provider of [undefined, "auto", "windows-credential-manager", "plaintext"]) {
+            for (const provider of [undefined, "auto", "windows", "text"]) {
                 const resolver = createRuntimeCredentialResolver({ provider, warn: (message) => warnings.push(message) })
                 expect(typeof resolver.resolve).toBe("function")
                 const unsafe = createRuntimeCredentialResolver({ provider, globalConfigRoot: process.cwd() })
@@ -226,7 +226,7 @@ describe("runtime credential resolver on Windows", (): void => {
                     provider, globalConfigRoot: process.cwd(), warn: (message) => warnings.push(message),
                 })
                 expect(await resolver.resolve("ssh", " runtime-native-id ")).toEqual({
-                    kind: "ssh", provider: "windows-credential-manager", profile: profiles.ssh,
+                    kind: "ssh", provider: "windows", profile: profiles.ssh,
                 })
             }
             expect(nativeReads).toEqual([
@@ -251,8 +251,8 @@ describe("runtime credential resolver on Windows", (): void => {
                     fileResult = { status: "found", contents: JSON.stringify({ version: 1, profiles: { [kind]: { [id]: profiles[kind] } } }) }
                     const { createRuntimeCredentialResolver } = await import(runtimePath)
                     const warnings = []
-                    const resolver = createRuntimeCredentialResolver({ provider: "plaintext", globalConfigRoot: root, warn: (message) => warnings.push(message) })
-                    expect(await resolver.resolve(kind, " " + id.toLowerCase() + " ")).toEqual({ kind, provider: "plaintext", profile: profiles[kind] })
+                    const resolver = createRuntimeCredentialResolver({ provider: "text", globalConfigRoot: root, warn: (message) => warnings.push(message) })
+                    expect(await resolver.resolve(kind, " " + id.toLowerCase() + " ")).toEqual({ kind, provider: "text", profile: profiles[kind] })
                     expect(warnings).toEqual([plaintextWarning])
                     expect(nativeReads).toEqual([])
                     expect(fileReads).toHaveLength(1)
@@ -275,7 +275,7 @@ describe("runtime credential resolver on Windows", (): void => {
                     const { createRuntimeCredentialResolver } = await import(runtimePath)
                     const warnings = []
                     const resolver = createRuntimeCredentialResolver({ provider: "auto", globalConfigRoot: root, warn: (message) => warnings.push(message) })
-                    expect(await resolver.resolve(kind, id)).toEqual({ kind, provider: "plaintext", profile: profiles[kind] })
+                    expect(await resolver.resolve(kind, id)).toEqual({ kind, provider: "text", profile: profiles[kind] })
                     expect(nativeReads).toEqual([{ kind, id }])
                     expect(fileReads).toHaveLength(1)
                     expect(warnings).toEqual([plaintextWarning])
@@ -300,7 +300,7 @@ describe("runtime credential resolver on Windows", (): void => {
                 const id = ${JSON.stringify(id)}
                 fileResult = { status: "found", contents: JSON.stringify({ version: 1, profiles: { ssh: { [id]: profiles.ssh } } }) }
                 const resolver = createRuntimeCredentialResolver({
-                    provider: "windows-credential-manager", globalConfigRoot: root, warn: (message) => warnings.push(message),
+                    provider: "windows", globalConfigRoot: root, warn: (message) => warnings.push(message),
                 })
                 await expectFailure(() => resolver.resolve("ssh", id), "missing", [id, root])
                 expect(nativeReads).toEqual([{ kind: "ssh", id }])
@@ -316,7 +316,7 @@ describe("runtime credential resolver on Windows", (): void => {
         await withTemporaryRoot(async (root: string): Promise<void> => {
             const configRoot = join(root, "uncreated-global-config")
             const before = await snapshotTree(root)
-            const policies: CredentialProviderPolicy[] = ["auto", "plaintext"]
+            const policies: CredentialProviderPolicy[] = ["auto", "text"]
             for (const provider of policies) {
                 const id = uniqueId()
                 await runIsolated(`
@@ -359,7 +359,7 @@ describe("runtime credential resolver on Windows", (): void => {
                 for (const kind of ["ssh", "db", "rest"]) {
                     nativeResult = { status: "found", profile: { username: "native-only-user", password: secret } }
                     if (kind === "rest") nativeResult = { status: "found", profile: { username: "native-only-user" } }
-                    expect(await resolver.resolve(kind, id)).toEqual({ kind, provider: "plaintext", profile: fallback[kind] })
+                    expect(await resolver.resolve(kind, id)).toEqual({ kind, provider: "text", profile: fallback[kind] })
                 }
                 expect(nativeReads).toEqual(["ssh", "db", "rest"].map((kind) => ({ kind, id })))
                 expect(fileReads).toHaveLength(3)
@@ -408,13 +408,13 @@ describe("runtime credential resolver on Windows", (): void => {
                 const completeId = ${JSON.stringify(completeId)}
                 fileResult = { status: "found", contents: JSON.stringify({ version: 1, profiles: { rest: { [id]: { password: secret }, [completeId]: profiles.rest } } }) }
                 const resolver = createRuntimeCredentialResolver({
-                    provider: "plaintext", globalConfigRoot: root, warn: (message) => warnings.push(message),
+                    provider: "text", globalConfigRoot: root, warn: (message) => warnings.push(message),
                 })
                 await expectFailure(() => resolver.resolve("rest", id), "incomplete", [id, root])
                 expect(nativeReads).toEqual([])
                 expect(fileReads).toHaveLength(1)
                 expect(warnings).toEqual([])
-                expect(await resolver.resolve("rest", completeId)).toEqual({ kind: "rest", provider: "plaintext", profile: profiles.rest })
+                expect(await resolver.resolve("rest", completeId)).toEqual({ kind: "rest", provider: "text", profile: profiles.rest })
                 expect(nativeReads).toEqual([])
                 expect(fileReads).toHaveLength(2)
                 expect(warnings).toEqual([plaintextWarning])
@@ -456,7 +456,7 @@ describe("runtime credential resolver on Windows", (): void => {
         })
     }, TEST_TIMEOUT_MS)
 
-    const unsafePolicies: CredentialProviderPolicy[] = ["auto", "plaintext"]
+    const unsafePolicies: CredentialProviderPolicy[] = ["auto", "text"]
     for (const provider of unsafePolicies) {
         test(`${provider} unsafe plaintext location returns fixed guidance without writes or leaks`, async (): Promise<void> => {
             await withTemporaryRoot(async (root: string): Promise<void> => {

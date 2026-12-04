@@ -103,7 +103,7 @@ export function createAutoChamberServiceHandlers(bootstrap: AutoChamberServiceBo
       return credentialResult(await profiles.listCredentialProfiles());
     },
     async createProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
-      if (!allowedKeys(body, ["kind", "id", "provider", "fields", "confirmPlaintext"])) return credentialFailure("invalid_request");
+      if (!allowedKeys(body, ["kind", "id", "provider", "fields", "confirmPlaintext", "expectedPolicy"])) return credentialFailure("invalid_request");
       return credentialResult(await profiles.createCredentialProfile(body));
     },
     async patchProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {

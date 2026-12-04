@@ -57,9 +57,11 @@ Config root is `OPENCODE_CONFIG_DIR`, else `XDG_CONFIG_HOME/opencode`, else `~/.
 }
 ```
 
-Use top-level `credentials`; nested `autocode.credentials` is rejected. `autocode.credentials` refers only to internal resolved config, not file schema. Project-level provider overrides are ignored. Accepted global providers are `auto` (default), `windows-credential-manager`, `linux-secret-service`, and `plaintext`.
+Use top-level `credentials`; nested `autocode.credentials` is rejected. `autocode.credentials` refers only to internal resolved config, not file schema. Project-level provider overrides are ignored. Accepted global providers are `auto` (default), `windows` (Windows Credential Manager), `linux` (Linux Secret Service, read-only), and `text` (unencrypted plaintext storage).
 
-An explicit provider pins reads to that provider with **zero fallback**, including missing, unavailable, or incomplete profiles. CLI writes accept only `windows-credential-manager` or `plaintext`, never `auto`.
+Manually update existing `credentials.provider` values: `plaintext` to `text`, `windows-credential-manager` to `windows`, and `linux-secret-service` to `linux`. The old values are not configuration aliases; existing user files are not automatically migrated or deleted. The CLI separately accepts `windows-credential-manager` and `plaintext` as compatibility values for `--provider`.
+
+An explicit provider pins reads to that provider with **zero fallback**, including missing, unavailable, or incomplete profiles. CLI writes accept `windows` or `text`, as well as their legacy CLI compatibility values, never `auto`.
 
 Plaintext storage is fixed at `<root>/credentials/profiles.json`. Arbitrary storage paths and helpers are not supported; workspace/Git storage paths are rejected.
 
@@ -67,7 +69,7 @@ Plaintext storage is fixed at `<root>/credentials/profiles.json`. Arbitrary stor
 
 Never put secret values in CLI arguments, model prompts, logs, or shell history. Do not dump environment variables or ask AI to read existing credentials. Examples below contain synthetic, non-secret data only.
 
-`set` and `import-env` require `--provider`, `--kind`, `--key`, and `--expected-sid`. Provider must be `windows-credential-manager` or `plaintext`; kind must be `ssh`, `db`, or `rest`. Windows requires the expected-SID assertion for **both native and plaintext writes**. Unknown or duplicate flags are rejected.
+`set` and `import-env` require `--provider`, `--kind`, `--key`, and `--expected-sid`. Provider must be `windows` or `text`; the CLI also accepts `windows-credential-manager` and `plaintext` for compatibility. These legacy values are not accepted in `credentials.provider`. Kind must be `ssh`, `db`, or `rest`. Windows requires the expected-SID assertion for **both native and plaintext writes**. Unknown or duplicate flags are rejected.
 
 IDs are trimmed and uppercased. SSH converts `-` to `_`; DB and REST reject hyphens. Remaining characters must be ASCII letters, digits, or underscore.
 
@@ -78,13 +80,13 @@ Both commands **replace the selected whole profile**, rather than patching field
 Default `set` prompts hide **all field inputs**, not only passwords. A blank prompt omits the field. For a synthetic SSH profile, enter `example.invalid` for `host`:
 
 ```powershell
-autocode-credentials set --provider windows-credential-manager --kind ssh --key DEMO --expected-sid $ExpectedSid
+autocode-credentials set --provider windows --kind ssh --key DEMO --expected-sid $ExpectedSid
 ```
 
 `set --stdin` accepts raw profile JSON, **not an envelope**. Input must be strict UTF-8, at most **65536 bytes**, with strings for every provided value and no unknown fields:
 
 ```powershell
-'{"host":"example.invalid"}' | autocode-credentials set --provider windows-credential-manager --kind ssh --key DEMO --expected-sid $ExpectedSid --stdin
+'{"host":"example.invalid"}' | autocode-credentials set --provider windows --kind ssh --key DEMO --expected-sid $ExpectedSid --stdin
 ```
 
 Stdin preserves explicit empty strings. For REST, raw JSON `{"authorization":""}` with `--kind rest` expresses an explicitly empty Authorization value; the hidden prompt cannot express it. The stdin cap does not override the smaller native envelope cap.
@@ -94,7 +96,7 @@ Stdin preserves explicit empty strings. For REST, raw JSON `{"authorization":""}
 Run `import-env` only in the explicitly chosen invoking shell that already holds the intended variables. It accepts the same flags as `set`, except **no `--stdin`**:
 
 ```powershell
-autocode-credentials import-env --provider windows-credential-manager --kind ssh --key DEMO --expected-sid $ExpectedSid
+autocode-credentials import-env --provider windows --kind ssh --key DEMO --expected-sid $ExpectedSid
 ```
 
 It reads only existing exact `AUTOCODE_<KIND>_<NORMALIZED_ID>_<FIELD>` names for the selected profile, such as `AUTOCODE_SSH_DEMO_HOST`. Kind and field suffixes are uppercase:
@@ -149,7 +151,7 @@ When plaintext is active, runtime emits a safe notice without credential values.
 
 Windows native storage caps the **full serialised envelope at 2560 UTF-8 bytes**. Unicode changes byte count; data is never truncated. The 65536-byte stdin allowance does not increase this cap.
 
-For a larger profile, consciously pin global `credentials.provider` to `plaintext`, then provision or import with `--provider plaintext` under the same verified identity and logon context. There is no automatic copy or migration.
+For a larger profile, consciously pin global `credentials.provider` to `text`, then provision or import with `--provider text` under the same verified identity and logon context. There is no automatic copy or migration.
 
 Plaintext is **UNENCRYPTED**, stored only at `<root>/credentials/profiles.json`, with a **1 MiB whole-store cap**. On Windows, a current-SID-only ACL protects the file. Do not edit the store manually or bypass its ACL.
 

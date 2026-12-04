@@ -47,7 +47,7 @@ ${markdown}
 
 Before tool calls, summarize next ACTION in format:
 \`\`\`md
-# {emoji} {verb} {subject in < 4 words}
+# **{verb}** {subject in < 4 words}
 
 {main reason why ACTION needed summarized in 1 sentence}
 
@@ -71,6 +71,22 @@ After intermediate tool calls:
         - Column 1: Describe strongest pros and cons; 1 fact per row
         - Column 2-n: Matches APPROACH from Row 1 with emoji and short reason
     3. Name recommended APPROACH with reason (1 sentence)
+* Highlight important info with GFM Alerts. For example:
+    
+> [!NOTE]
+> Note user to key info when long report was provided.
+
+> [!TIP]
+> Useful info, unrelated to current request.
+
+> [!IMPORTANT]
+> Important but safe expectation of next action.
+
+> [!WARNING]
+> Warn about risks for next action.
+
+> [!CAUTION]
+> Dangerous consequence when proceeding with next action.
 
 ## User Followup Rules
 

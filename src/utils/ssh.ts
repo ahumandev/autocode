@@ -2,11 +2,19 @@ import { promises as nodeFs } from "node:fs"
 import { Client } from "ssh2"
 import type { ConnectConfig, FileEntryWithStats, Stats } from "ssh2"
 import { createAbortResponse, createErrorResponse } from "./tools"
+import {
+    DEFAULT_SSH_COMMAND_TIMEOUT_MS,
+    DEFAULT_SSH_IDLE_TIMEOUT_MS,
+    DEFAULT_SSH_MAX_OUTPUT_BYTES,
+    DEFAULT_SSH_PORT,
+} from "./ssh_defaults"
 
-export const DEFAULT_SSH_PORT = 22
-export const DEFAULT_SSH_IDLE_TIMEOUT_MS = 5 * 60 * 1000
-export const DEFAULT_SSH_COMMAND_TIMEOUT_MS = 30000
-export const DEFAULT_SSH_MAX_OUTPUT_BYTES = 65536
+export {
+    DEFAULT_SSH_COMMAND_TIMEOUT_MS,
+    DEFAULT_SSH_IDLE_TIMEOUT_MS,
+    DEFAULT_SSH_MAX_OUTPUT_BYTES,
+    DEFAULT_SSH_PORT,
+} from "./ssh_defaults"
 
 export type SshAuthMethod = "password" | "privateKey" | "agent" | "none"
 

@@ -411,6 +411,16 @@ describe("runCredentialsCli SID preflight and providers", (): void => {
             expectNoWrites(harness)
         })
 
+        test(`Linux windows ${command} retains native preflight checks`, async (): Promise<void> => {
+            const input = guardedInput()
+            const harness = makeHarness({ platform: "linux", stdin: input.input })
+            const args = windowsArgs("db", "selected", command)
+            args[args.indexOf("windows-credential-manager")] = "windows"
+            expectFailure(harness, await runCredentialsCli(args, harness.deps), ERROR_MESSAGES.unsupported, [CONTEXT])
+            expect(input.readCount === 0).toBe(true)
+            expectNoWrites(harness)
+        })
+
         test(`Linux plaintext ${command} rejects SID assertions`, async (): Promise<void> => {
             const input = guardedInput()
             const harness = makeHarness({ platform: "linux", stdin: input.input })
@@ -429,6 +439,15 @@ describe("runCredentialsCli SID preflight and providers", (): void => {
             expect(harness.identityCalls.length === 0).toBe(true)
             expect(JSON.stringify(harness.plaintextCalls[0]?.[3]) === JSON.stringify({})).toBe(true)
             expect(harness.output.stderr === PLAINTEXT + "\n").toBe(true)
+        })
+
+        test(`Linux text ${command} uses the same plaintext writer`, async (): Promise<void> => {
+            const profile = { connection: sentinel() }
+            const harness = makeHarness({ platform: "linux", stdin: stdinJson(profile), env: environmentFor("db", "SELECTED", profile) })
+            const args = commandArgs(command, "db", "plaintext")
+            args[args.indexOf("plaintext")] = "text"
+            if (command === "set") args.push("--stdin")
+            expectSaved(harness, await runCredentialsCli(args, harness.deps), "db", "SELECTED", profile, "plaintext")
         })
     }
 

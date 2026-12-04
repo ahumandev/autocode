@@ -102,7 +102,6 @@ describe("shared config loader filesystem integration", () => {
         expect(result.config?.credentials).toEqual({ provider: "auto" })
         expect(result.config?.tiers).toEqual({})
         expect(result.trace).toEqual([])
-        expect(result.tierSources).toEqual([])
     })
 
     test.serial("applies JSONC priority and global then all local OpenCode then AutoCode precedence", async () => {
@@ -146,7 +145,7 @@ describe("shared config loader filesystem integration", () => {
         expect(fallback.trace[0]?.origin?.file).toBe(globalJson)
     })
 
-    test.serial("tracks direct, provider, and legacy tier precedence and origins", async () => {
+    test.serial("tracks direct and provider tier precedence and origins while ignoring legacy keys", async () => {
         const globalOpen = join(global, "opencode.jsonc")
         const globalAuto = join(global, "autocode.jsonc")
         const worktreeOpen = join(worktree, "opencode.json")
@@ -171,21 +170,11 @@ describe("shared config loader filesystem integration", () => {
 
         writeDocument(local(worktree), { autocode: { model: { cheap: "legacy" } } })
         result = await details()
-        expect(result.config?.tiers.cheap).toEqual({ model: "legacy", variant: undefined })
-        expect(result.trace).toContainEqual({
-            target: ["tiers", "cheap", "variant"], action: "clear",
-            cause: { file: local(worktree), path: ["autocode", "model", "cheap"] },
-        })
+        expect(result.config?.tiers.cheap).toEqual({ model: "updated-provider", variant: "provider-variant" })
         writeDocument(local(intermediate), { autocode: { tiers: { cheap: { variant: "direct-final" } }, model: { cheap: "ignored" } } })
         result = await details()
-        expect(result.config?.tiers.cheap).toEqual({ model: "legacy", variant: "direct-final" })
-        expect(result.trace).toContainEqual({
-            target: ["tiers", "cheap", "model"], action: "ignored",
-            origin: { file: local(intermediate), path: ["autocode", "model", "cheap"] },
-        })
-        expect(result.tierSources).toContainEqual({
-            file: local(intermediate), tiers: { cheap: { variant: "direct-final" } }, model: { cheap: "ignored" },
-        })
+        expect(result.config?.tiers.cheap).toEqual({ model: "updated-provider", variant: "direct-final" })
+        expect(result.trace.some((event) => event.origin?.path[1] === "model")).toBe(false)
         writeDocument(local(active), { autocode: { tier: "acme" } })
         result = await details()
         expect(result.config?.tiers.cheap).toEqual({ model: "updated-provider", variant: "provider-variant" })
@@ -297,8 +286,7 @@ describe("shared config loader filesystem integration", () => {
         expect(result.scopes[0]?.id).toBe(settingsScopeId(globalAuto))
         expect(result.scopes[0]?.revision).toBe(settingsRevision(globalAuto, readFileSync(globalAuto)))
         expect(result.scopes[2]?.revision).toBe(settingsRevision(local(intermediate), null))
-        expect(result.scopes[1]?.values ?? []).toContainEqual({ path: ["autocode", "model", "cheap"], value: "legacy", legacy: "overridden" })
-        expect(result.scopes[1]?.values ?? []).toContainEqual({ path: ["autocode", "variant", "cheap"], value: "legacy-variant", legacy: "used" })
+        expect(result.scopes[1]?.values).toEqual([])
         expect(result.scopes[3]?.permissionCount).toBe(2)
         expect(result.scopes[3]?.externalDirectory).toEqual([{ index: 1, resource: "shared/*", effect: "allow" }])
         expect(result.effective?.values ?? []).toContainEqual({
@@ -396,6 +384,79 @@ describe("shared config loader filesystem integration", () => {
             scopeId, revision, patches: [{ op: "set", path: ["autocode", "memory", "directory"], value: "after" }],
         })).rejects.toMatchObject({ code: "conflict" })
         expect(snapshot(root)).toEqual(changed)
+    })
+
+    test.serial("projects selectable mappings at each loader scope while ignoring legacy keys", async () => {
+        const globalFile = join(global, "autocode.jsonc")
+        const activeFile = local(active)
+        const context = { worktree, directory: active }
+        writeDocument(join(global, "opencode.jsonc"), { autocode: { tiers: { wrapper: { cheap: { model: "open/model" } } } } })
+        write(globalFile, '{\n // keep\n "autocode": { "skills": {}, "tiers": { "draft": { "cheap": { "variant": "high" } } } }, "other": true\n}\n')
+        writeDocument(local(intermediate), { autocode: { tiers: { later: { fast: { model: "open/later" } } } } })
+        writeDocument(activeFile, { autocode: { model: { cheap: "legacy/model" } } })
+        let result = await readSettings(context)
+        const globalScope = result.scopes.find((scope) => scope.file === globalFile)
+        const activeScope = result.scopes.find((scope) => scope.file === activeFile)
+        expect(globalScope?.selectableProviders).toContain("wrapper")
+        expect(globalScope?.selectableProviders).not.toContain("draft")
+        expect(globalScope?.selectableProviders).not.toContain("later")
+        expect(activeScope?.selectableProviders).toContain("later")
+        if (!globalScope?.revision || !activeScope?.revision) throw new Error("Missing revision")
+        result = await updateSettings(context, {
+            scopeId: globalScope.id, revision: globalScope.revision,
+            patches: [
+                { op: "set", path: ["autocode", "tiers", "draft", "cheap", "model"], value: "open/model" },
+                { op: "set", path: ["autocode", "tier"], value: "draft" },
+            ],
+        })
+        expect(result.scopes.find((scope) => scope.file === globalFile)?.selectableProviders).toContain("draft")
+        expect(result.effective?.values.find((value) => value.path.join(".") === "autocode.tiers.cheap.model")?.value).toBe("open/model")
+        expect(result.effective?.values.find((value) => value.path.join(".") === "autocode.tiers.cheap.variant")?.value).toBe("high")
+        const refreshed = result.scopes.find((scope) => scope.file === globalFile)
+        if (!refreshed?.revision) throw new Error("Missing refreshed revision")
+        result = await updateSettings(context, {
+            scopeId: refreshed.id, revision: refreshed.revision,
+            patches: [{ op: "remove", path: ["autocode", "tier"] }],
+        })
+        expect(result.effective?.values.find((value) => value.path.join(".") === "autocode.tiers.cheap.model")).toBeUndefined()
+        expect(readFileSync(globalFile, "utf8")).toContain("// keep")
+        expect(readFileSync(globalFile, "utf8")).toContain('"other": true')
+    })
+
+    test.serial("ignores wrapper legacy keys without legacy diagnostics", async () => {
+        const globalWrapper = join(global, "opencode.jsonc")
+        const localWrapper = join(worktree, "opencode.jsonc")
+        writeDocument(join(global, "autocode.jsonc"), { autocode: { skills: {} } })
+        writeDocument(globalWrapper, { autocode: { tiers: {}, model: { cheap: "ignored/global" }, variant: { cheap: "high" } } })
+        writeDocument(localWrapper, { autocode: { tier: "missing", model: { fast: "ignored/local" } } })
+        writeDocument(local(active), { autocode: { model: { cheap: "used/legacy" } } })
+        const context = { worktree, directory: active }
+        const details = await loadAutocodeConfigDetails(context)
+        const service = await readSettings(context)
+        expect(details.config).toEqual(await ordinary())
+        expect(details.config?.tiers.cheap).toBeUndefined()
+        expect(details.config?.tiers.fast).toBeUndefined()
+        expect("ignoredWrapperLegacy" in service).toBe(false)
+        expect(details.trace).toContainEqual({
+            target: ["tier"], action: "ignored", origin: { file: localWrapper, path: ["autocode", "tier"] },
+        })
+    })
+
+    test.serial("excludes blank and model-less mapping names from selection", async () => {
+        const file = join(global, "autocode.jsonc")
+        writeDocument(file, { autocode: { skills: {}, tier: "ready", tiers: {
+            "": { cheap: { model: "open/model" } },
+            "  ": { cheap: { model: "open/model" } },
+            empty: { cheap: { variant: "high" } },
+            malformed: { cheap: { model: "not-a-provider-model" } },
+            ready: { cheap: { model: "open/model" } },
+        } } })
+        const result = await readSettings({ worktree, directory: active })
+        expect(result.scopes.find((scope) => scope.file === file)?.selectableProviders).toEqual(["ready"])
+        expect(result.effective?.values).toContainEqual({
+            path: ["autocode", "tiers", "cheap", "variant"], value: null, source: null, overridden: [],
+            cause: { file, path: ["autocode", "tier"], scopeId: settingsScopeId(file) },
+        })
     })
 
     test.serial("rejects edits to invalid configuration without changing files", async () => {

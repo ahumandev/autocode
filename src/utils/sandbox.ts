@@ -5,6 +5,7 @@ import { cp, lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from
 import { existsSync } from "node:fs"
 import path from "node:path"
 import { ensureSessionJobWorkspace, resolveAgentsStorageRoot, type JobToolFileSystem, type JobWorkspaceEntry, type SessionJobContext } from "./jobs"
+import { DEFAULT_SANDBOX_CACHE_SUFFIX, DEFAULT_SANDBOX_SYNC_METHOD, defaultSandboxExpiry } from "./sandbox_defaults"
 
 export const allowedSandboxDistros = ["alpine", "debian", "ubuntu", "archlinux", "opensuse"] as const
 export const supportedAlpineArchitectures = ["x86_64", "aarch64", "armv7"] as const
@@ -341,7 +342,7 @@ export function normalizeOptionalDistro(input: unknown): SandboxValidationResult
 
 export function resolveSandboxCachePath(config: SandboxConfig | undefined, deps: Pick<SandboxDependencies, "process"> = defaultSandboxDependencies): string {
     const configured = config?.distro_cache_path?.trim()
-    const base = configured || path.join(deps.process.env.HOME || deps.process.env.USERPROFILE || process.cwd(), ".cache", "autocode", "distros")
+    const base = configured || path.join(deps.process.env.HOME || deps.process.env.USERPROFILE || process.cwd(), ...DEFAULT_SANDBOX_CACHE_SUFFIX)
     if (base.startsWith("~/")) return path.join(deps.process.env.HOME || process.cwd(), base.slice(2))
     if (base === "~") return deps.process.env.HOME || process.cwd()
     return base
@@ -465,7 +466,7 @@ async function resolveAlpineMinirootfsDownload(architecture: ManualArchitecture,
 }
 
 export async function detectEffectiveSandboxSyncMethod(config: SandboxConfig | undefined, deps: SandboxDependencies = defaultSandboxDependencies): Promise<EffectiveSandboxSyncMethod> {
-    const requested = config?.sync_method ?? "auto"
+    const requested = config?.sync_method ?? DEFAULT_SANDBOX_SYNC_METHOD
     if (requested === "copy") return "copy"
     // overlayfs is accepted as a requested method, but rootfs materialization falls back unless a safe mount path is implemented.
     if (requested === "overlayfs") return "copy"
@@ -691,7 +692,7 @@ async function copySandboxRootfsWithCpArchive(cacheRootfsPath: string, destinati
 }
 
 function parseExpire(value: string | number | undefined, effectiveMethod: EffectiveSandboxSyncMethod): number | undefined {
-    if (value === undefined) return effectiveMethod === "copy" ? 30 * 24 * 60 * 60 * 1000 : undefined
+    if (value === undefined) return defaultSandboxExpiry(effectiveMethod)
     if (typeof value === "number") return Number.isFinite(value) && value >= 0 ? value : undefined
     const normalized = value.trim().toLowerCase()
     if (!normalized || normalized === "never") return undefined

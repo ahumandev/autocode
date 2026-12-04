@@ -14,10 +14,6 @@ ${resumeInstruction}
 </resume_instruction>
 3. Exclude noise like unimportant user discussions or unrelated verbose tool output. Redact secrets, tokens, credentials, and private keys.
 4. Call \`autocode_session_create\` with agent="${agent}" and complete handoff prompt as \`prompt\`
-5. Provide md link to new session in response for example:
-
-\`\`\`md
-Follow ${agent} session: [Title Of New Session](http://127.0.0.1:4096/abc/session/ses_1234)
-\`\`\`
+5. On success, include the exact Markdown link from the tool response's \`message\` in your response; never reconstruct the URL from the session ID or append a path.
 `
 }

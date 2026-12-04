@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { CredentialError } from "./types"
 import { WindowsCredentialProcessError } from "./windows-process"
@@ -6,13 +9,189 @@ import { WindowsCredentialProcessError } from "./windows-process"
 const WINDOWS_PATH = fileURLToPath(new URL("./windows.ts", import.meta.url))
 const PROCESS_PATH = fileURLToPath(new URL("./windows-process.ts", import.meta.url))
 const TYPES_PATH = fileURLToPath(new URL("./types.ts", import.meta.url))
+const SERVICE_PATH = fileURLToPath(new URL("../autochamber/credentials.ts", import.meta.url))
+const PLAINTEXT_PATH = fileURLToPath(new URL("./plaintext.ts", import.meta.url))
+const PROVISION_PATH = fileURLToPath(new URL("./provision.ts", import.meta.url))
+const HANDLERS_PATH = fileURLToPath(new URL("../autochamber/service/handlers.ts", import.meta.url))
+const CONFIG_PATH = fileURLToPath(new URL("../config.ts", import.meta.url))
 const SECRET = "synthetic-windows-credential-test-canary"
 
 describe("Windows credential provider with fake transport", (): void => {
+    test("strict helper source retains guards against filtered native targets", async (): Promise<void> => {
+        const helper = await readFile(new URL("./windows-credentials.ps1", import.meta.url), "utf8")
+        expect(helper).toContain('operation == "enumerate-strict"')
+        expect(helper).toContain('CredEnumerate(strict ? null : prefix + "*", 0, out count, out credentials)')
+        expect(helper).toContain("!target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)")
+        expect(helper).toContain('credential.Type != GenericCredential || !target.StartsWith(prefix, StringComparison.Ordinal)')
+        expect(helper).toMatch(/!seen\.Add\(id\)\)\s*\{\s*if \(strict\)\s*throw new Failure\("invalid"\)/)
+        expect(helper).toContain("if (count > MaximumCredentials")
+    })
+
+    test("handler default Windows profile path uses pinned guarded writes with fake native process", async (): Promise<void> => {
+        const source = `
+            import { expect, mock } from "bun:test"
+            import { createHash } from "node:crypto"
+            const childProcess = await import("node:child_process")
+            const fs = await import("node:fs/promises")
+            const config = await import(${JSON.stringify(CONFIG_PATH)})
+            const { WindowsCredentialProcessError } = await import(${JSON.stringify(PROCESS_PATH)})
+            mock.module("node:child_process", () => ({
+                ...childProcess,
+                spawn() { throw new Error("Native process launch forbidden") },
+            }))
+            mock.module("node:fs/promises", () => ({
+                ...fs,
+                async lstat() { throw Object.assign(new Error("synthetic missing path"), { code: "ENOENT" }) },
+            }))
+            mock.module(${JSON.stringify(CONFIG_PATH)}, () => ({
+                ...config,
+                async loadAutocodeConfigDetails() {
+                    return { config: { credentials: { provider: "auto" } }, candidates: [] }
+                },
+            }))
+            Object.defineProperty(process, "platform", { value: "win32" })
+            const sid = "S-1-5-21-123"
+            const luid = "0000000000000001"
+            let observedSid = sid
+            let observedLuid = luid
+            let scanMode = "valid"
+            let failWrite = false
+            const stored = new Map()
+            const calls = []
+            const stamp = raw => createHash("sha256").update(raw, "utf8").digest("hex").toUpperCase()
+            mock.module(${JSON.stringify(PROCESS_PATH)}, () => ({
+                WindowsCredentialProcessError,
+                async runWindowsCredentialOperation(request, options = {}) {
+                    calls.push({ request, options })
+                    if (request.operation === "profile-identity") {
+                        return { version: 1, status: "ok", profileSid: observedSid, authenticationId: observedLuid }
+                    }
+                    if (request.operation === "profile-file-read") {
+                        expect(options.expectedSid).toBe(sid)
+                        expect(request.authenticationId).toBe(luid)
+                        return { version: 1, status: "missing", nativeCode: 2 }
+                    }
+                    if (request.operation === "file-write") throw new Error("Plaintext fallback forbidden")
+                    if (options.expectedSid !== observedSid || request.authenticationId !== observedLuid) {
+                        throw new WindowsCredentialProcessError("denied")
+                    }
+                    if (request.operation === "profile-file-write") throw new WindowsCredentialProcessError("denied")
+                    if (request.operation === "profile-enumerate") {
+                        if (request.kind === "rest" && scanMode === "failure") throw new WindowsCredentialProcessError("failed")
+                        if (request.kind === "rest" && scanMode === "unverified") {
+                            return { version: 1, status: "ok", ids: ["BAD", "BAD"] }
+                        }
+                        const prefix = "AutoCode/v1/" + request.kind + "/"
+                        return { version: 1, status: "ok", ids: [...stored.keys()]
+                            .filter(target => target.startsWith(prefix)).map(target => target.slice(prefix.length)) }
+                    }
+                    if (request.operation === "profile-read") {
+                        const payload = stored.get(request.target)
+                        return payload === undefined ? { version: 1, status: "missing", nativeCode: 1168 }
+                            : { version: 1, status: "ok", payload, stamp: stamp(payload) }
+                    }
+                    if (request.operation === "profile-write") {
+                        if (failWrite) throw new WindowsCredentialProcessError("denied")
+                        const current = stored.get(request.target)
+                        if (request.expectedStamp !== (current === undefined ? "missing" : stamp(current))) {
+                            throw new WindowsCredentialProcessError("denied")
+                        }
+                        stored.set(request.target, request.payload)
+                        return { version: 1, status: "ok" }
+                    }
+                    throw new Error("Unexpected native operation")
+                },
+            }))
+            const { createAutoChamberServiceHandlers } = await import(${JSON.stringify(HANDLERS_PATH)})
+            const handlers = createAutoChamberServiceHandlers({ projects: [] })
+            const writes = () => calls.filter(item => item.request.operation === "profile-write")
+            const input = { kind: "rest", id: "api", provider: "windows", fields: { authorization: "synthetic-token" } }
+            const listing = await handlers.listProfiles()
+            expect(listing.ok).toBe(true)
+            expect(listing.data.providers.find(item => item.provider === "windows")).toMatchObject({ unavailable: false, readOnly: false })
+            expect(listing.data.providers.find(item => item.provider === "text")).toMatchObject({ unavailable: false, readOnly: false })
+            const scans = calls.filter(item => item.request.operation === "profile-enumerate")
+            expect(new Set(scans.map(item => item.request.kind))).toEqual(new Set(["db", "rest", "ssh"]))
+            expect(scans.every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
+            expect(calls.some(item => item.request.operation === "profile-file-read")).toBe(true)
+            const created = await handlers.createProfile(input)
+            expect(created.ok).toBe(true)
+            expect(writes().at(-1)).toMatchObject({
+                options: { expectedSid: sid },
+                request: { operation: "profile-write", target: "AutoCode/v1/rest/API", authenticationId: luid, expectedStamp: "missing" },
+            })
+            const catalog = await handlers.listProfiles()
+            expect(catalog.data.profiles).toMatchObject([{ id: "API", provider: "windows", readOnly: false, unavailable: false }])
+            const priorStamp = stamp(stored.get("AutoCode/v1/rest/API"))
+            const update = { kind: "rest", id: "api", provider: "windows", revision: created.data.revision,
+                confirm: true, fields: { authorization: { op: "set", value: "synthetic-rotated" } } }
+            expect((await handlers.patchProfile(update)).ok).toBe(true)
+            expect(writes().at(-1)).toMatchObject({
+                options: { expectedSid: sid }, request: { authenticationId: luid, expectedStamp: priorStamp },
+            })
+            expect((await handlers.patchProfile(update)).body.error.code).toBe("stale_revision")
+            const beforeFailures = writes().length
+            for (const mode of ["failure", "unverified"]) {
+                scanMode = mode
+                const failedCatalog = await handlers.listProfiles()
+                expect(failedCatalog.data.providers.find(item => item.provider === "windows").unavailable).toBe(true)
+                for (const provider of ["windows", "text"]) {
+                    const result = await handlers.createProfile({ ...input, id: "other", provider, confirmPlaintext: true })
+                    expect(result.body.error.code).toBe("provider_unavailable")
+                }
+            }
+            scanMode = "valid"
+            observedLuid = "0000000000000002"
+            expect((await handlers.createProfile({ ...input, id: "other" })).body.error.code).toBe("provider_unavailable")
+            observedLuid = luid
+            observedSid = "S-1-5-21-456"
+            expect((await handlers.createProfile({ ...input, id: "other" })).body.error.code).toBe("provider_unavailable")
+            observedSid = sid
+            expect(writes()).toHaveLength(beforeFailures)
+            failWrite = true
+            expect((await handlers.createProfile({ ...input, id: "other" })).body.error.code).toBe("write_failed")
+            failWrite = false
+            expect((await handlers.createProfile({
+                ...input, id: "other", provider: "text", confirmPlaintext: true,
+            })).body.error.code).toBe("provider_unavailable")
+            expect((await handlers.createProfile({
+                ...input, id: "other", provider: "text",
+            })).body.error.code).toBe("plaintext_confirmation_required")
+            expect(calls.filter(item => ["profile-enumerate", "profile-read", "profile-write"].includes(item.request.operation))
+                .every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
+            expect(calls.some(item => item.request.operation === "file-write" || item.request.operation === "write")).toBe(false)
+            expect(stored.has("AutoCode/v1/rest/OTHER")).toBe(false)
+        `
+        const directory = await mkdtemp(join(tmpdir(), "autocode-handler-mock-"))
+        try {
+            const script = join(directory, "handler-mock.mjs")
+            await writeFile(script, source)
+            const env = {
+                HOME: directory, USERPROFILE: directory, XDG_CONFIG_HOME: directory,
+                TEMP: directory, TMP: directory, TMPDIR: directory,
+                OPENCODE_CONFIG_DIR: "C:\\SyntheticProfiles\\config",
+                ...(process.platform === "win32" ? { SystemRoot: "C:\\Windows", WINDIR: "C:\\Windows" } : {}),
+            }
+            const child = Bun.spawn([process.execPath, "--no-env-file", script], {
+                cwd: directory, env, stdout: "pipe", stderr: "pipe",
+            })
+            const [exitCode, stdout, stderr] = await Promise.all([
+                child.exited, new Response(child.stdout).text(), new Response(child.stderr).text(),
+            ])
+            expect({ exitCode, stdout, stderr }).toEqual({ exitCode: 0, stdout: "", stderr: "" })
+        } finally {
+            await rm(directory, { recursive: true, force: true })
+        }
+    }, 60_000)
+
     test("covers SID policy, Unicode profiles, validation, and redaction without native access", async (): Promise<void> => {
         const source = `
             import { expect, mock } from "bun:test"
             import { Buffer } from "node:buffer"
+            import { createHash } from "node:crypto"
+            for (const key of ["AUTOCODE_DOTENV_SYNTHETIC", "BUN_OPTIONS", "NODE_OPTIONS", "NODE_PATH"]) {
+                expect(process.env[key]).toBeUndefined()
+            }
             const childProcess = await import("node:child_process")
             mock.module("node:child_process", () => ({
                 ...childProcess,
@@ -26,6 +205,19 @@ describe("Windows credential provider with fake transport", (): void => {
             const stored = new Map()
             const requests = []
             let nextResponse
+            let inventoryMode = "valid"
+            let failWrite = false
+            let observedSid = sid
+            let observedAuthenticationId = "0000000000000001"
+            let omitProfileStamp = false
+            let identityCalls = 0
+            let driftOnIdentity = 0
+            let strictRestCalls = 0
+            let failOnStrictRest = 0
+            let inventoryKind = "rest"
+            let profileReads = 0
+            let driftOnProfileRead = 0
+            let driftBeforeProfileWrite = false
             mock.module(${JSON.stringify(PROCESS_PATH)}, () => ({
                 WindowsCredentialProcessError,
                 async runWindowsCredentialOperation(request, options = {}) {
@@ -38,8 +230,35 @@ describe("Windows credential provider with fake transport", (): void => {
                     if (options.expectedSid !== undefined && options.expectedSid !== sid) {
                         throw new WindowsCredentialProcessError("denied")
                     }
-                    if (request.operation === "identity") return { version: 1, status: "ok", identity }
+                    if (request.operation === "identity") {
+                        if (++identityCalls === driftOnIdentity) observedSid = "S-1-5-21-456"
+                        return { version: 1, status: "ok", identity: { ...identity, sid: observedSid } }
+                    }
+                    if (request.operation === "profile-identity") {
+                        if (++identityCalls === driftOnIdentity) observedSid = "S-1-5-21-456"
+                        return { version: 1, status: "ok", profileSid: observedSid, authenticationId: observedAuthenticationId }
+                    }
+                    if ((request.operation === "profile-read" || request.operation === "profile-enumerate")
+                        && (options.expectedSid !== observedSid || request.authenticationId !== observedAuthenticationId)) {
+                        throw new WindowsCredentialProcessError("denied")
+                    }
+                    if (request.operation === "enumerate" || request.operation === "enumerate-strict" || request.operation === "profile-enumerate") {
+                        if (request.operation !== "enumerate" && request.kind === "rest"
+                            && ++strictRestCalls === failOnStrictRest) throw new WindowsCredentialProcessError("invalid")
+                        if (request.operation !== "enumerate" && request.kind === inventoryKind) {
+                            if (inventoryMode === "invalid" || inventoryMode === "too_large") throw new WindowsCredentialProcessError(inventoryMode)
+                            if (inventoryMode === "unavailable") return { version: 1, status: "unavailable", nativeCode: 1312 }
+                            if (inventoryMode === "noncanonical") return { version: 1, status: "ok", ids: ["lowercase"] }
+                            if (inventoryMode === "duplicate") return { version: 1, status: "ok", ids: ["API", "API"] }
+                            if (inventoryMode === "overflow") return { version: 1, status: "ok", ids: Array.from({ length: 129 }, (_, i) => "ID_" + i) }
+                            if (inventoryMode === "malformed") return { version: 1, status: "ok", ids: null }
+                        }
+                        const prefix = "AutoCode/v1/" + request.kind + "/"
+                        return { version: 1, status: "ok", ids: [...stored.keys()]
+                            .filter(target => target.startsWith(prefix)).map(target => target.slice(prefix.length)) }
+                    }
                     if (request.operation === "write") {
+                        if (failWrite) throw new WindowsCredentialProcessError("denied")
                         stored.set(request.target, request.payload)
                         return { version: 1, status: "ok" }
                     }
@@ -47,6 +266,31 @@ describe("Windows credential provider with fake transport", (): void => {
                         return stored.has(request.target)
                             ? { version: 1, status: "ok", payload: stored.get(request.target) }
                             : { version: 1, status: "missing", nativeCode: 1168 }
+                    }
+                    if (request.operation === "profile-read") {
+                        if (++profileReads === driftOnProfileRead && stored.has(request.target)) {
+                            stored.set(request.target, " " + stored.get(request.target))
+                        }
+                        return stored.has(request.target)
+                            ? { version: 1, status: "ok", payload: stored.get(request.target),
+                                stamp: omitProfileStamp ? undefined : createHash("sha256").update(stored.get(request.target), "utf8").digest("hex").toUpperCase() }
+                            : { version: 1, status: "missing", nativeCode: 1168 }
+                    }
+                    if (request.operation === "profile-write") {
+                        if (failWrite) throw new WindowsCredentialProcessError("denied")
+                        if (options.expectedSid !== observedSid || request.authenticationId !== observedAuthenticationId) {
+                            throw new WindowsCredentialProcessError("denied")
+                        }
+                        if (driftBeforeProfileWrite) {
+                            stored.set(request.target, stored.has(request.target) ? " " + stored.get(request.target)
+                                : JSON.stringify({ version: 1, kind: "rest", fields: { authorization: "concurrent" } }))
+                        }
+                        const expected = stored.has(request.target)
+                            ? createHash("sha256").update(stored.get(request.target), "utf8").digest("hex").toUpperCase()
+                            : "missing"
+                        if (request.expectedStamp !== expected) throw new WindowsCredentialProcessError("denied")
+                        stored.set(request.target, request.payload)
+                        return { version: 1, status: "ok" }
                     }
                     if (request.operation === "delete") {
                         return stored.delete(request.target)
@@ -56,7 +300,8 @@ describe("Windows credential provider with fake transport", (): void => {
                     throw new Error("Unexpected operation")
                 },
             }))
-            const { createWindowsCredentialProvider, deleteWindowsProfile, getWindowsCredentialIdentity, writeWindowsProfile } =
+            const { createWindowsCredentialProvider, createWindowsProfileProvider, deleteWindowsProfile,
+                getWindowsCredentialIdentity, getWindowsProfileStamp, writeGuardedWindowsProfile, writeWindowsProfile } =
                 await import(${JSON.stringify(WINDOWS_PATH)})
             const profiles = {
                 ssh: { host: "  hôte-例.example.test  ", username: "  opérateur_用户🧪  ", password: secret + ":é漢🧪\\\\\\r\\n\\t\\0" },
@@ -80,6 +325,15 @@ describe("Windows credential provider with fake transport", (): void => {
                 }
             }
             expect(await getWindowsCredentialIdentity({ expectedSid: sid })).toEqual(identity)
+            const guardPin = { sid, authenticationId: observedAuthenticationId }
+            const guardTarget = "AutoCode/v1/rest/GUARDED"
+            await writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "synthetic" }, guardPin, "missing")
+            expect(requests.at(-1).request.operation).toBe("profile-write")
+            await rejected(() => writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "replacement" }, guardPin, "missing"), "denied", [])
+            const guardStamp = createHash("sha256").update(stored.get(guardTarget), "utf8").digest("hex").toUpperCase()
+            await writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "replacement" }, guardPin, guardStamp)
+            await rejected(() => writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "other" }, guardPin, guardStamp), "denied", [])
+            stored.delete(guardTarget)
             for (const kind of ["ssh", "db", "rest"]) {
                 const id = kind === "ssh" ? "test-id" : "TEST_ID"
                 const target = "AutoCode/v1/" + kind + "/TEST_ID"
@@ -193,14 +447,354 @@ describe("Windows credential provider with fake transport", (): void => {
                 expect(requests.length).toBe(count)
                 expect(stored.get(target)).toBe(before)
             }
+            stored.clear()
+            const strictProvider = createWindowsCredentialProvider({ expectedSid: sid }, true)
+            const stamps = new WeakMap()
+            const stampFor = target => stored.has(target)
+                ? createHash("sha256").update(stored.get(target), "utf8").digest("hex").toUpperCase() : "missing"
+            const stampedStrictProvider = {
+                enumerate: kind => strictProvider.enumerate(kind),
+                async read(kind, id) {
+                    const result = await strictProvider.read(kind, id)
+                    if (result.status === "found") stamps.set(result, stampFor("AutoCode/v1/" + kind + "/" + id))
+                    return result
+                },
+            }
+            expect(await strictProvider.enumerate("db")).toEqual([])
+            expect(requests.at(-1)).toEqual({
+                request: { operation: "enumerate-strict", kind: "db" },
+                options: { expectedSid: sid },
+            })
+            await createWindowsCredentialProvider().enumerate("db")
+            expect(requests.at(-1).request.operation).toBe("enumerate")
+            const plaintextStored = new Map()
+            let failPlainInventory = false
+            const plaintextProvider = () => ({
+                async enumerate(kind) {
+                    if (failPlainInventory) throw new Error("synthetic inventory failure")
+                    const prefix = kind + "/"
+                    return [...plaintextStored.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+                },
+                async read(kind, id) {
+                    const profile = plaintextStored.get(kind + "/" + id)
+                    return profile === undefined ? { status: "missing" } : { status: "found", profile }
+                },
+            })
+            const plaintext = await import(${JSON.stringify(PLAINTEXT_PATH)})
+            mock.module(${JSON.stringify(PLAINTEXT_PATH)}, () => ({
+                ...plaintext,
+                createPlaintextCredentialProvider: plaintextProvider,
+            }))
+            const provision = await import(${JSON.stringify(PROVISION_PATH)})
+            mock.module(${JSON.stringify(PROVISION_PATH)}, () => ({
+                ...provision,
+                async createPinnedWindowsPlaintextProvider() { return plaintextProvider() },
+                async writePinnedWindowsPlaintextProfile() { throw new Error("synthetic writer failure") },
+            }))
+            const { createCredentialProfileService } = await import(${JSON.stringify(SERVICE_PATH)})
+            const plaintextWrites = []
+            let failPlainWrite = false
+            let policy = "auto"
+            let policyCalls = 0
+            let changePolicyOnCall = 0
+            const serviceOptions = {
+                platform: "win32", expectedSid: sid,
+                loadPolicy: async () => {
+                    if (++policyCalls === changePolicyOnCall) policy = "windows"
+                    return policy
+                },
+                writePlaintextAtomic: async (kind, id, fields, expected, expectedSid, pin) => {
+                    if (pin?.sid !== observedSid || pin?.authenticationId !== observedAuthenticationId) throw new Error("pin mismatch")
+                    if (failPlainWrite) throw new Error("synthetic plaintext failure")
+                    plaintextWrites.push({ kind, id, expected, expectedSid })
+                    plaintextStored.set(kind + "/" + id, { ...fields })
+                },
+            }
+            const input = { kind: "rest", id: "api", provider: "windows", fields: { authorization: "Bearer " + secret } }
+            const nativeWrites = () => requests.filter(item => item.request.operation === "write" || item.request.operation === "profile-write").length
+            const defaultService = createCredentialProfileService(serviceOptions)
+            const defaultListing = await defaultService.listCredentialProfiles()
+            expect(defaultListing.ok).toBe(true)
+            expect(defaultListing.data.profiles).toEqual([])
+            expect(defaultListing.data.providers.find(item => item.provider === "windows").unavailable).toBe(false)
+            const defaultCreated = await defaultService.createCredentialProfile(input)
+            expect(defaultCreated.ok).toBe(true)
+            expect((await defaultService.listCredentialProfiles()).data.profiles).toMatchObject([
+                { kind: "rest", id: "API", provider: "windows", unavailable: false, readOnly: false },
+            ])
+            expect(requests.filter(item => item.request.operation === "profile-write").at(-1)).toMatchObject({
+                request: { authenticationId: observedAuthenticationId, expectedStamp: "missing" }, options: { expectedSid: sid },
+            })
+            const defaultUpdate = { kind: "rest", id: "api", provider: "windows", revision: defaultCreated.data.revision,
+                confirm: true, fields: { authorization: { op: "set", value: "rotated" } } }
+            const originalStamp = createHash("sha256").update(stored.get("AutoCode/v1/rest/API"), "utf8").digest("hex").toUpperCase()
+            expect((await defaultService.updateCredentialProfile(defaultUpdate)).ok).toBe(true)
+            expect(requests.filter(item => item.request.operation === "profile-write").at(-1).request.expectedStamp).toBe(originalStamp)
+            expect((await defaultService.updateCredentialProfile(defaultUpdate)).error.code).toBe("stale_revision")
+            const currentDefault = (await defaultService.listCredentialProfiles()).data.profiles[0]
+            const driftUpdate = { ...defaultUpdate, revision: currentDefault.revision,
+                fields: { authorization: { op: "set", value: "replacement" } } }
+            const writesBeforeDrift = nativeWrites()
+            driftOnProfileRead = profileReads + 2
+            expect((await defaultService.updateCredentialProfile(driftUpdate)).error.code).toBe("stale_revision")
+            driftOnProfileRead = 0
+            expect(nativeWrites()).toBe(writesBeforeDrift)
+            omitProfileStamp = true
+            expect((await defaultService.updateCredentialProfile(driftUpdate)).error.code).toBe("provider_unavailable")
+            omitProfileStamp = false
+            const currentAfterDrift = (await defaultService.listCredentialProfiles()).data.profiles[0]
+            driftBeforeProfileWrite = true
+            expect((await defaultService.updateCredentialProfile({ ...driftUpdate, revision: currentAfterDrift.revision })).error.code).toBe("write_failed")
+            expect(JSON.parse(stored.get("AutoCode/v1/rest/API")).fields.authorization).toBe("rotated")
+            expect((await defaultService.createCredentialProfile({ ...input, id: "concurrent" })).error.code).toBe("write_failed")
+            expect(JSON.parse(stored.get("AutoCode/v1/rest/CONCURRENT")).fields.authorization).toBe("concurrent")
+            driftBeforeProfileWrite = false
+            stored.clear()
+            expect(plaintextWrites).toHaveLength(0)
+            const autoNoPlainWriter = createCredentialProfileService({
+                platform: "win32", expectedSid: sid, loadPolicy: async () => "auto",
+            })
+            expect((await autoNoPlainWriter.listCredentialProfiles()).data.providers.find(item => item.provider === "text").readOnly).toBe(false)
+            expect((await autoNoPlainWriter.createCredentialProfile({ ...input, id: "no_plain_writer" })).ok).toBe(true)
+            expect((await autoNoPlainWriter.createCredentialProfile({
+                ...input, id: "plain_blocked", provider: "text", confirmPlaintext: true,
+            })).error.code).toBe("provider_unavailable")
+            const writesBeforePlainInventoryFailure = nativeWrites()
+            failPlainInventory = true
+            expect((await autoNoPlainWriter.createCredentialProfile({ ...input, id: "plain_inventory_failure" })).error.code).toBe("provider_unavailable")
+            expect(nativeWrites()).toBe(writesBeforePlainInventoryFailure)
+            failPlainInventory = false
+            stored.clear()
+            const noPlainWriterService = createCredentialProfileService({
+                platform: "win32", expectedSid: sid, loadPolicy: async () => "text",
+            })
+            const noPlainWriterListing = await noPlainWriterService.listCredentialProfiles()
+            expect(noPlainWriterListing.data.providers.find(item => item.provider === "text").readOnly).toBe(false)
+            expect((await noPlainWriterService.createCredentialProfile({
+                ...input, provider: "text", confirmPlaintext: true,
+            })).error.code).toBe("write_failed")
+            expect(plaintextWrites).toHaveLength(0)
+            const pinTarget = "AutoCode/v1/rest/PINNED"
+            stored.set(pinTarget, JSON.stringify({ version: 1, kind: "rest", fields: { authorization: "synthetic" } }))
+            const suppliedPin = { sid, authenticationId: observedAuthenticationId }
+            const pinnedProvider = createWindowsProfileProvider(suppliedPin)
+            suppliedPin.sid = "S-1-5-21-456"
+            suppliedPin.authenticationId = "0000000000000002"
+            await pinnedProvider.enumerate("rest")
+            expect(requests.at(-1).options.expectedSid).toBe(sid)
+            expect(requests.at(-1).request.authenticationId).toBe(observedAuthenticationId)
+            const stamped = await pinnedProvider.read("rest", "PINNED")
+            expect(requests.at(-1).options.expectedSid).toBe(sid)
+            expect(requests.at(-1).request.authenticationId).toBe(observedAuthenticationId)
+            expect(getWindowsProfileStamp(stamped)).toBe(stampFor(pinTarget))
+            expect(JSON.stringify(stamped)).not.toContain(stampFor(pinTarget))
+            omitProfileStamp = true
+            await rejected(() => pinnedProvider.read("rest", "PINNED"), "failed", [])
+            omitProfileStamp = false
+            nextResponse = { version: 1, status: "missing" }
+            await rejected(() => pinnedProvider.read("rest", "PINNED"), "failed", [])
+            expect((await defaultService.listCredentialProfiles()).ok).toBe(true)
+            for (const item of requests.filter(item => item.request.operation === "profile-read"
+                || item.request.operation === "profile-enumerate")) {
+                expect(item.options.expectedSid).toBe(sid)
+                expect(item.request.authenticationId).toBe(observedAuthenticationId)
+            }
+            expect(requests.some(item => item.request.operation === "profile-read" && item.request.target === pinTarget)).toBe(true)
+            stored.delete(pinTarget)
+            const afterAutoNoPlainWriter = nativeWrites()
+            nextResponse = { version: 1, status: "ok", profileSid: sid }
+            expect((await defaultService.createCredentialProfile(input)).error.code).toBe("provider_unavailable")
+            observedAuthenticationId = "0000000000000002"
+            expect((await defaultService.createCredentialProfile(input)).error.code).toBe("provider_unavailable")
+            expect(nativeWrites()).toBe(afterAutoNoPlainWriter)
+            observedAuthenticationId = "0000000000000001"
+            const noWriterService = createCredentialProfileService({
+                ...serviceOptions,
+                createProvider: async name => name === "windows" ? stampedStrictProvider : plaintextProvider(),
+                getWindowsStamp: result => stamps.get(result),
+                windowsInventoryComplete: true,
+            })
+            expect((await noWriterService.createCredentialProfile(input)).error.code).toBe("provider_unavailable")
+            expect(nativeWrites()).toBe(afterAutoNoPlainWriter)
+            const service = createCredentialProfileService({
+                ...serviceOptions,
+                createProvider: async name => name === "windows" ? stampedStrictProvider : plaintextProvider(),
+                getWindowsStamp: result => stamps.get(result),
+                windowsInventoryComplete: true,
+                writeWindows: async (kind, id, fields, pin, expectedStamp) => {
+                    if (pin.sid !== observedSid || pin.authenticationId !== observedAuthenticationId) throw new Error("pin mismatch")
+                    if (expectedStamp !== stampFor("AutoCode/v1/" + kind + "/" + id)) throw new Error("stamp mismatch")
+                    await writeGuardedWindowsProfile(kind, id, fields, pin, expectedStamp)
+                },
+            })
+            const listing = await service.listCredentialProfiles()
+            expect(listing.ok).toBe(true)
+            expect(listing.data.profiles).toEqual([])
+            expect(listing.data.providers.find(item => item.provider === "windows").unavailable).toBe(false)
+            const created = await service.createCredentialProfile(input)
+            expect(created.ok).toBe(true)
+            expect(created.data.id).toBe("API")
+            expect(requests.filter(item => item.request.operation === "profile-write").at(-1).options.expectedSid).toBe(sid)
+            const validListing = await service.listCredentialProfiles()
+            expect(validListing.data.profiles).toMatchObject([{ kind: "rest", id: "API", provider: "windows", unavailable: false }])
+            const noWriterListing = await noWriterService.listCredentialProfiles()
+            const beforeNoWriterUpdate = nativeWrites()
+            expect((await noWriterService.updateCredentialProfile({
+                kind: "rest", id: "api", provider: "windows", revision: noWriterListing.data.profiles[0].revision, confirm: true,
+                fields: { authorization: { op: "set", value: "other" } },
+            })).error.code).toBe("provider_unavailable")
+            expect(nativeWrites()).toBe(beforeNoWriterUpdate)
+            const sshTarget = "AutoCode/v1/ssh/DEV_WEST"
+            stored.set(sshTarget, JSON.stringify({ version: 1, kind: "ssh", fields: { host: "synthetic-host", agent: "synthetic-agent" } }))
+            const sshInput = { kind: "ssh", id: "dev-west", fields: { host: "synthetic-host", agent: "synthetic-agent" }, confirmPlaintext: true }
+            const beforeCollisionWrites = nativeWrites()
+            const beforeCollisionPlaintext = plaintextWrites.length
+            for (const provider of ["windows", "text"]) {
+                const expected = provider === "windows" ? "duplicate_profile" : "provider_unavailable"
+                expect((await defaultService.createCredentialProfile({ ...sshInput, provider })).error.code).toBe(expected)
+                expect((await service.createCredentialProfile({ ...sshInput, provider })).error.code).toBe(expected)
+            }
+            expect(requests.some(item => item.request.operation === "read" && item.request.target === sshTarget)).toBe(true)
+            expect(nativeWrites()).toBe(beforeCollisionWrites)
+            expect(plaintextWrites.length).toBe(beforeCollisionPlaintext)
+            stored.delete(sshTarget)
+            expect((await service.createCredentialProfile({ ...input, provider: "text", confirmPlaintext: true })).error.code).toBe("provider_unavailable")
+            expect((await service.updateCredentialProfile({
+                kind: "rest", id: "api", provider: "windows", revision: created.data.revision,
+                fields: { authorization: { op: "set", value: "new" } },
+            })).error.code).toBe("confirmation_required")
+            const updated = await service.updateCredentialProfile({
+                kind: "rest", id: "api", provider: "windows", revision: created.data.revision, confirm: true,
+                fields: { authorization: { op: "set", value: "new" } },
+            })
+            expect(updated.ok).toBe(true)
+            policy = "text"
+            const plainInput = { ...input, id: "plain", provider: "text" }
+            expect((await service.createCredentialProfile(plainInput)).error.code).toBe("plaintext_confirmation_required")
+            const plainCreated = await service.createCredentialProfile({ ...plainInput, confirmPlaintext: true })
+            expect(plainCreated.ok).toBe(true)
+            expect(plaintextWrites).toMatchObject([{ kind: "rest", id: "PLAIN", expected: { status: "missing" }, expectedSid: sid }])
+            const plainUpdate = {
+                kind: "rest", id: "plain", provider: "text", revision: plainCreated.data.revision, confirm: true,
+                fields: { authorization: { op: "set", value: "new plain" } },
+            }
+            expect((await service.updateCredentialProfile(plainUpdate)).error.code).toBe("plaintext_confirmation_required")
+            expect((await service.updateCredentialProfile({ ...plainUpdate, confirmPlaintext: true })).ok).toBe(true)
+            expect(plaintextWrites[1]).toMatchObject({ kind: "rest", id: "PLAIN", expected: { status: "found" }, expectedSid: sid })
+            policy = "auto"
+            for (const mode of ["invalid", "too_large", "unavailable", "noncanonical", "duplicate", "overflow", "malformed"]) {
+                inventoryMode = mode
+                const writesBefore = nativeWrites()
+                const plainBefore = plaintextWrites.length
+                const failedListing = await service.listCredentialProfiles()
+                expect(failedListing.ok).toBe(true)
+                const windows = failedListing.data.providers.find(item => item.provider === "windows")
+                expect(windows.unavailable).toBe(true)
+                if (mode === "too_large" || mode === "overflow") expect(windows.truncated).toBe(true)
+                for (const provider of ["windows", "text"]) {
+                    expect((await service.createCredentialProfile({
+                        ...input, id: "other", provider, confirmPlaintext: true,
+                    })).error.code).toBe("provider_unavailable")
+                }
+                expect(nativeWrites()).toBe(writesBefore)
+                expect(plaintextWrites.length).toBe(plainBefore)
+            }
+            inventoryMode = "valid"
+            for (const kind of ["db", "rest", "ssh"]) {
+                inventoryKind = kind
+                for (const mode of ["invalid", "too_large", "unavailable", "noncanonical", "duplicate", "overflow", "malformed"]) {
+                    inventoryMode = mode
+                    const writesBefore = nativeWrites()
+                    const plainBefore = plaintextWrites.length
+                    const unavailable = await defaultService.listCredentialProfiles()
+                    expect(unavailable.data.providers.find(item => item.provider === "windows").unavailable).toBe(true)
+                    if (mode === "too_large" || mode === "overflow") expect(unavailable.data.truncated).toBe(true)
+                    for (const provider of ["windows", "text"]) {
+                        expect((await defaultService.createCredentialProfile({
+                            ...input, id: "other", provider, confirmPlaintext: true,
+                        })).error.code).toBe("provider_unavailable")
+                    }
+                    expect(nativeWrites()).toBe(writesBefore)
+                    expect(plaintextWrites.length).toBe(plainBefore)
+                }
+            }
+            inventoryKind = "rest"
+            inventoryMode = "valid"
+            for (const provider of ["windows", "text"]) {
+                const writesBefore = nativeWrites()
+                const plainBefore = plaintextWrites.length
+                failOnStrictRest = strictRestCalls + 2
+                expect((await service.createCredentialProfile({
+                    ...input, id: "other", provider, confirmPlaintext: true,
+                })).error.code).toBe(provider === "windows" ? "stale_revision" : "provider_unavailable")
+                failOnStrictRest = 0
+                driftOnIdentity = identityCalls + 2
+                expect((await service.createCredentialProfile({
+                    ...input, id: "other", provider, confirmPlaintext: true,
+                })).error.code).toBe("provider_unavailable")
+                observedSid = sid
+                driftOnIdentity = 0
+                expect(nativeWrites()).toBe(writesBefore)
+                expect(plaintextWrites.length).toBe(plainBefore)
+            }
+            changePolicyOnCall = policyCalls + 2
+            const beforePolicyChange = nativeWrites()
+            expect((await service.createCredentialProfile({ ...input, id: "other" })).error.code).toBe("stale_revision")
+            expect(nativeWrites()).toBe(beforePolicyChange)
+            policy = "auto"
+            changePolicyOnCall = 0
+            const plainBeforeFailure = plaintextWrites.length
+            failWrite = true
+            expect((await service.createCredentialProfile({ ...input, id: "other" })).error.code).toBe("write_failed")
+            failWrite = false
+            expect(plaintextWrites.length).toBe(plainBeforeFailure)
+            const nativeBeforePlainFailure = nativeWrites()
+            policy = "text"
+            failPlainWrite = true
+            expect((await service.createCredentialProfile({
+                ...input, id: "other", provider: "text", confirmPlaintext: true,
+            })).error.code).toBe("write_failed")
+            failPlainWrite = false
+            expect(nativeWrites()).toBe(nativeBeforePlainFailure)
+            expect(plaintextWrites.length).toBe(plainBeforeFailure)
+            const offWindows = createCredentialProfileService({
+                platform: "darwin", loadPolicy: async () => "windows",
+            })
+            const beforeOffWindows = nativeWrites()
+            expect((await offWindows.listCredentialProfiles()).data.providers.find(item => item.provider === "windows").unavailable).toBe(true)
+            expect((await offWindows.createCredentialProfile(input)).error.code).toBe("provider_unavailable")
+            expect(nativeWrites()).toBe(beforeOffWindows)
+            expect(plaintextWrites.length).toBe(plainBeforeFailure)
+            const strictRequests = requests.filter(item => item.request.operation === "enumerate-strict")
+            expect(strictRequests.length).toBeGreaterThan(0)
+            expect(strictRequests.every(item => item.options.expectedSid === sid)).toBe(true)
+            expect(new Set(strictRequests.map(item => item.request.kind))).toEqual(new Set(["db", "rest", "ssh"]))
+            const pinnedRequests = requests.filter(item => item.request.operation === "profile-enumerate")
+            expect(pinnedRequests.every(item => item.options.expectedSid === sid && item.request.authenticationId === "0000000000000001")).toBe(true)
+            expect(new Set(pinnedRequests.map(item => item.request.kind))).toEqual(new Set(["db", "rest", "ssh"]))
         `
-        const child = Bun.spawn([process.execPath, "--eval", source], { stdout: "pipe", stderr: "pipe" })
-        const [exitCode, stdout, stderr] = await Promise.all([
-            child.exited,
-            new Response(child.stdout).text(),
-            new Response(child.stderr).text(),
-        ])
-        expect({ exitCode, stdout, stderr }).toEqual({ exitCode: 0, stdout: "", stderr: "" })
+        const directory = await mkdtemp(join(tmpdir(), "autocode-windows-mock-"))
+        try {
+            await writeFile(join(directory, ".env"), "AUTOCODE_DOTENV_SYNTHETIC=synthetic\n")
+            const script = join(directory, "windows-mock.mjs")
+            await writeFile(script, source)
+            const env = {
+                HOME: directory, USERPROFILE: directory, XDG_CONFIG_HOME: directory,
+                TEMP: directory, TMP: directory, TMPDIR: directory,
+                ...(process.platform === "win32" ? { SystemRoot: "C:\\Windows", WINDIR: "C:\\Windows" } : {}),
+            }
+            const child = Bun.spawn([process.execPath, "--no-env-file", script], {
+                cwd: directory, env, stdout: "pipe", stderr: "pipe",
+            })
+            const [exitCode, stdout, stderr] = await Promise.all([
+                child.exited,
+                new Response(child.stdout).text(),
+                new Response(child.stderr).text(),
+            ])
+            expect({ exitCode, stdout, stderr }).toEqual({ exitCode: 0, stdout: "", stderr: "" })
+        } finally {
+            await rm(directory, { recursive: true, force: true })
+        }
     }, 60_000)
 
     test("keeps process error nativeCode metadata nonenumerable and failed message fixed", (): void => {

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Server } from "node:http";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { createAutoChamberServiceServer, MAX_SERVICE_JSON_BYTES, type AutoChamberServiceServerOptions } from "./server";
 
 const TOKEN = "a".repeat(48);
@@ -78,6 +81,27 @@ function expectSafe(result: HttpResult, status: number): void {
 }
 
 describe("AutoChamber service HTTP boundary", () => {
+  test("authenticates directory browsing and returns only directories for absolute host paths", async () => {
+    const root = await mkdtemp(join(tmpdir(), "autochamber-browse-"));
+    try {
+      await mkdir(join(root, "child"));
+      await writeFile(join(root, "secret.txt"), PROFILE_DATA);
+      await withServer({}, async (port): Promise<void> => {
+        expectSafe(await send(port, `/directories?directory=${encodeURIComponent(root)}`), 401);
+        const result = await send(port, `/directories?directory=${encodeURIComponent(root)}`, "GET", AUTH);
+        expectSafe(result, 200);
+        expect(JSON.parse(result.body)).toEqual({
+          path: root, parent: dirname(root), platform: process.platform === "win32" ? "windows" : "linux", directories: ["child"],
+        });
+        expect(result.body).not.toContain("secret.txt");
+        expect((await send(port, "/directories?directory=relative", "GET", AUTH)).status).toBe(400);
+        expect((await send(port, "/directories?directory=%00", "GET", AUTH)).status).toBe(400);
+        expect((await send(port, `/directories?directory=${encodeURIComponent(join(root, "missing"))}`, "GET", AUTH)).status).toBe(500);
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   test("denies missing, wrong, and malformed authorization before routing or handlers", async () => {
     let calls = 0;
     const read = (): Record<string, unknown> => { calls++; return { ok: true }; };

@@ -43,8 +43,8 @@ describe("credentials CLI listing", (): void => {
             }),
         }
         const resolver = createCredentialResolver({
-            providers: { plaintext: provider },
-            provider: "plaintext",
+            providers: { text: provider },
+            provider: "text",
             platform: "darwin",
             warn: (): void => {},
         })
@@ -75,8 +75,8 @@ describe("credentials CLI listing", (): void => {
             enumerate: mock(async (kind: CredentialKind): Promise<string[]> => kind === "db" ? ids : []),
         }
         const resolver = createCredentialResolver({
-            providers: { plaintext: provider },
-            provider: "plaintext",
+            providers: { text: provider },
+            provider: "text",
             platform: "darwin",
             warn: (): void => {},
         })

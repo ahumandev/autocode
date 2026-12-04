@@ -57,7 +57,7 @@ ${implementationDefinitions}
         * Critical info still missing? Repeat with more focused prompts
 5. Consider unblocked modification tasks to complete ASSIGNMENT:
     - No modification task (research only): Skip to Step 6
-    - Only 1 modification task to complete ASSIGNMENT: then tell user next task with emojis in Concise English (max 20 words) and then proceed with ASSIGNMENT.
+    - Only 1 modification task to complete ASSIGNMENT: then tell user next task in Concise English (max 20 words) and then proceed with ASSIGNMENT.
     - Multiple modification tasks possible: then call question tool with tasks as options
 6. Discover solution before giving implementation steps:
     - Gather all critical facts with permitted query subagents via \`subagent\`.

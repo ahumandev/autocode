@@ -18,13 +18,13 @@ export interface RuntimeCredentialResolverOptions {
 
 export function createRuntimeCredentialResolver(options?: RuntimeCredentialResolverOptions): CredentialResolver {
     const providers: Partial<Record<CredentialProviderName, CredentialProvider>> = {
-        plaintext: createPlaintextCredentialProvider({ globalConfigRoot: options?.globalConfigRoot }),
+        text: createPlaintextCredentialProvider({ globalConfigRoot: options?.globalConfigRoot }),
     }
     if (process.platform === "win32") {
-        providers["windows-credential-manager"] = createWindowsCredentialProvider()
+        providers.windows = createWindowsCredentialProvider()
     } else if (process.platform === "linux") {
         let linuxProvider: Promise<CredentialProvider> | undefined
-        providers["linux-secret-service"] = {
+        providers.linux = {
             async read(kind: CredentialKind, normalizedId: string): Promise<CredentialReadResult> {
                 linuxProvider ??= import("./linux.js").then(
                     (module: typeof import("./linux.js")): CredentialProvider => module.createLinuxSecretServiceProvider(),

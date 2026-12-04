@@ -408,7 +408,137 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
     })
 
     describe.skipIf(process.platform !== "win32")("bounded credential transport lifecycle", (): void => {
-        
+        test("validates private profile pins and stamps using fake child responses", async (): Promise<void> => {
+            const sid = "S-1-5-21-123"
+            const authenticationId = "0123456789ABCDEF"
+            const target = "AutoCode/v1/rest/SYNTHETIC"
+            const stamp = "A".repeat(64)
+            async function respond(request: WindowsCredentialRequest, response: object, options: WindowsCredentialProcessOptions = {}): Promise<WindowsCredentialResponse> {
+                const clock = new LifecycleClock()
+                const child = new LifecycleChild()
+                const operation = createWindowsCredentialOperation({
+                    spawn: (): ChildProcessWithoutNullStreams => child as unknown as ChildProcessWithoutNullStreams,
+                    now: (): number => clock.time,
+                    setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => clock.setTimer(callback, milliseconds),
+                    clearTimer: (timer: ReturnType<typeof setTimeout>): void => clock.clearTimer(timer),
+                })
+                const pending = operation(request, options)
+                child.stdout.emit("data", Buffer.from(`${JSON.stringify(response)}\n`))
+                child.stdout.emit("end")
+                child.stderr.emit("end")
+                child.emit("close", 0, null)
+                return pending
+            }
+            const identity = await respond({ operation: "profile-identity" },
+                { version: 1, status: "ok", profileSid: sid, authenticationId }, { expectedSid: sid })
+            expect(identity).toMatchObject({ status: "ok", profileSid: sid, authenticationId })
+            await expect(respond({ operation: "profile-identity" },
+                { version: 1, status: "ok", profileSid: sid, authenticationId: "bad" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            const request: WindowsCredentialRequest = { operation: "profile-read", target, authenticationId }
+            const result = await respond(request, { version: 1, status: "ok", payload: "synthetic", stamp }, { expectedSid: sid })
+            expect(result.status).toBe("ok")
+            if (result.status !== "ok") throw new Error("Expected profile read")
+            expect(result.stamp).toBe(stamp)
+            expect(JSON.stringify(result)).not.toContain(stamp)
+            for (const value of [undefined, "", "a".repeat(64), "A".repeat(63), `${stamp}\n`]) {
+                await expect(respond(request, { version: 1, status: "ok", payload: "synthetic", stamp: value },
+                    { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            }
+            await expect(respond(request, { version: 1, status: "missing" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            expect(await respond(request, { version: 1, status: "missing", nativeCode: 1168 }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "missing", nativeCode: 1168 })
+            expect(await respond({ operation: "profile-enumerate", kind: "rest", authenticationId },
+                { version: 1, status: "ok", ids: ["SYNTHETIC"] }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok", ids: ["SYNTHETIC"] })
+            const write: WindowsCredentialRequest = {
+                operation: "profile-write", target, authenticationId, expectedStamp: stamp, payload: "synthetic",
+            }
+            expect(await respond(write, { version: 1, status: "ok" }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok" })
+            expect(await respond({ ...write, expectedStamp: "missing" }, { version: 1, status: "ok" }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok" })
+            const fileWrite: WindowsCredentialRequest = {
+                operation: "profile-file-write", path: "C:\\Synthetic\\credentials\\profiles.json",
+                authenticationId, expectedStamp: stamp, payload: "AP+A",
+            }
+            const fileRead: WindowsCredentialRequest = {
+                operation: "profile-file-read", path: fileWrite.path, authenticationId,
+            }
+            const fileResult = await respond(fileRead, { version: 1, status: "ok", payload: "AP+A", stamp }, { expectedSid: sid })
+            expect(fileResult.status).toBe("ok")
+            if (fileResult.status !== "ok") throw new Error("Expected profile file read")
+            expect(fileResult.payload).toBe("AP+A")
+            expect(fileResult.stamp).toBe(stamp)
+            expect(JSON.stringify(fileResult)).not.toContain(stamp)
+            expect(await respond(fileRead, { version: 1, status: "missing", nativeCode: 2 }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "missing", nativeCode: 2 })
+            for (const response of [
+                { version: 1, status: "missing", nativeCode: 3 },
+                { version: 1, status: "ok", payload: "AB==", stamp },
+                { version: 1, status: "ok", payload: "AP+A", stamp: "bad" },
+            ]) {
+                await expect(respond(fileRead, response, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            }
+            expect(await respond(fileWrite, { version: 1, status: "ok" }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok" })
+            expect(await respond({ ...fileWrite, expectedStamp: "missing", payload: "" },
+                { version: 1, status: "ok" }, { expectedSid: sid })).toEqual({ version: 1, status: "ok" })
+            await expect(respond(fileWrite, { version: 1, status: "error", code: "locked" },
+                { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(respond(write, { version: 1, status: "error", code: "denied" },
+                { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            let spawned = false
+            const operation = createWindowsCredentialOperation({
+                spawn: (): ChildProcessWithoutNullStreams => {
+                    spawned = true
+                    throw new Error("unexpected spawn")
+                },
+                now: (): number => 0,
+                setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => setTimeout(callback, milliseconds),
+                clearTimer: (timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer),
+            })
+            await expect(operation(request)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ operation: "profile-read", target, authenticationId: "invalid" },
+                { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...write, expectedStamp: "" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...write, expectedStamp: `${stamp}\n` }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(write)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(fileWrite)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(fileRead)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...fileRead, authenticationId: "bad" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...fileWrite, authenticationId: "bad" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...fileWrite, expectedStamp: "a".repeat(64) }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...fileWrite, payload: "AB==" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            expect(spawned).toBe(false)
+        })
+
+        test("profile file timeout reports unknown outcome without retry", async (): Promise<void> => {
+            const clock = new LifecycleClock()
+            const child = new LifecycleChild()
+            let launches = 0
+            const operation = createWindowsCredentialOperation({
+                spawn: (): ChildProcessWithoutNullStreams => {
+                    launches++
+                    return child as unknown as ChildProcessWithoutNullStreams
+                },
+                now: (): number => clock.time,
+                setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => clock.setTimer(callback, milliseconds),
+                clearTimer: (timer: ReturnType<typeof setTimeout>): void => clock.clearTimer(timer),
+            })
+            let failure: unknown
+            const pending = operation({
+                operation: "profile-file-write", path: "C:\\Synthetic\\credentials\\profiles.json",
+                payload: "AP+A", authenticationId: "0123456789ABCDEF", expectedStamp: "missing",
+            }, { expectedSid: "S-1-5-21-123", timeoutMs: LIFECYCLE_TIMEOUT_MS }).catch((error: unknown): void => { failure = error })
+            clock.advance(LIFECYCLE_TIMEOUT_MS + LIFECYCLE_GRACE_MS)
+            await pending
+            expect(failure).toBeInstanceOf(WindowsCredentialProcessError)
+            expect((failure as WindowsCredentialProcessError).outcomeUnknown).toBe(true)
+            expect((failure as WindowsCredentialProcessError).artifactCleanupUnconfirmed).toBe(true)
+            expect((failure as WindowsCredentialProcessError).cleanupUnconfirmed).toBe(true)
+            expect(launches).toBe(1)
+        })
+
         test("sends synthetic payload and SID through stdin, never argv", async (): Promise<void> => {
             const clock = new LifecycleClock()
             const child = new LifecycleChild()

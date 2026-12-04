@@ -2,6 +2,7 @@ import { tool } from "@opencode-ai/plugin"
 import type { OpencodeClient } from "@opencode-ai/sdk"
 import { createAbortResponse, createRetryResponse, flattenError } from "@/utils/tools"
 import { assertDirectSandboxPath, assertSafeSandboxDeletionPath, cleanupExpiredSandboxCacheEntries, defaultSandboxDependencies, detectEffectiveSandboxSyncMethod, detectSandboxBackend, ensureSandboxRootfsCache, getSandboxHomePath, getSandboxRootHomePath, getSandboxRootfsPath, materializeSandboxRootfs, normalizeOptionalDistro, normalizeSandboxName, readSandboxMetadata, resolveSandboxOwner, validateSandboxMetadata, writeSandboxMetadata, type EffectiveSandboxSyncMethod, type SandboxConfig, type SandboxDependencies, type SandboxDistro, type SandboxMetadata, type SandboxPaths } from "@/utils/sandbox"
+import { DEFAULT_SANDBOX_SYNC_METHOD } from "@/utils/sandbox_defaults"
 import { addBubblewrapBind, addBubblewrapProxyEnv, addOptionalBubblewrapReadOnlyBind, bubblewrapHostNetworkReadOnlyBinds, bubblewrapQuickEtcReadOnlyBinds, bubblewrapQuickRootReadOnlyBinds, pathExists, redactProxyCredentials } from "@/utils/autocode_sandbox_helpers"
 
 const limitationGuidance = "Sandbox uses bubblewrap (bwrap) only; proot and proot-distro are unsupported."
@@ -182,7 +183,7 @@ export function createAutocodeSandboxCreateTool(client?: OpencodeClient, deps: S
                 if (backend.backend === "macos_unsupported" || backend.backend === "unsupported") {
                     return JSON.stringify({ ok: false, status: "unsupported", backend: backend.backend, reason: backend.reason, guidance: backend.guidance ?? limitationGuidance, signals: backend.signals })
                 }
-                const requestedSyncMethod = sandboxConfig.sync_method ?? "auto"
+                const requestedSyncMethod = sandboxConfig.sync_method ?? DEFAULT_SANDBOX_SYNC_METHOD
                 let effectiveSyncMethod: EffectiveSandboxSyncMethod | undefined
                 let backendData: SandboxMetadata["backend_data"] = { bwrap: "bwrap", policy: "autocode_bubblewrap_v1", internet_enabled: network }
                 if (distro.value) {

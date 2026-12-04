@@ -40,7 +40,7 @@ describe("shared credential lookup", (): void => {
                 calls.push({ kind, id })
                 return {
                     kind,
-                    provider: "plaintext",
+                    provider: "text",
                     profile: { connection: "postgres://db.example/reporting" } as unknown as CredentialProfile<K>,
                 }
             },
@@ -51,7 +51,7 @@ describe("shared credential lookup", (): void => {
         expect(calls).toEqual([{ kind: "db", id: "REPORTING" }])
         expect(result).toEqual({
             kind: "db",
-            provider: "plaintext",
+            provider: "text",
             profile: { connection: "postgres://db.example/reporting" },
         })
     })
@@ -71,8 +71,8 @@ describe("credential profile listing", (): void => {
             : [])
         const provider: CredentialProvider = { read: reads, enumerate }
         const resolver = createCredentialResolver({
-            providers: { plaintext: provider },
-            provider: "plaintext",
+            providers: { text: provider },
+            provider: "text",
             platform: "darwin",
             warn: (): void => {},
         })
@@ -102,7 +102,7 @@ describe("credential profile listing", (): void => {
                 resolveCalls.push({ kind, id })
                 return {
                     kind,
-                    provider: "plaintext",
+                    provider: "text",
                     profile: { authorization: "Bearer listed" } as unknown as CredentialProfile<K>,
                 }
             },

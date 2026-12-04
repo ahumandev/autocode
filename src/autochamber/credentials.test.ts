@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test"
 import type { ChildProcessWithoutNullStreams } from "node:child_process"
+import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import type { OpencodeClient } from "@opencode-ai/sdk"
 import { createCredentialResolver } from "../credentials/resolver"
-import type { CredentialKind, CredentialProvider, CredentialProviderPolicy } from "../credentials/types"
+import type { CredentialKind, CredentialProvider, CredentialProviderPolicy, CredentialReadResult } from "../credentials/types"
+import type { WindowsProfilePin } from "../credentials/windows"
 import { serializeCredentialEnvelope } from "../credentials/validation"
 import { createWindowsCredentialOperation, type CredentialChildDependencies } from "../credentials/windows-process"
 import { createAutocodeDbSchemasTool } from "../tools/autocode_db"
@@ -24,9 +26,14 @@ import {
 const SECRET = "fixture-secret-canary"
 const USER = "fixture-user-canary"
 const SID = "S-1-5-21-123"
+const AUTHENTICATION_ID = "0000000000000001"
 
 type Fields = Record<string, string>
 type Stores = Record<CredentialServiceProvider, Map<string, Fields>>
+
+function fixtureStamp(fields: unknown): string {
+    return createHash("sha256").update(JSON.stringify(fields)).digest("hex").toUpperCase()
+}
 
 function success<T>(result: CredentialServiceResult<T>): T {
     if (!result.ok) throw new Error(`Unexpected service error: ${result.error.code}`)
@@ -45,15 +52,16 @@ function expectFailure<T>(result: CredentialServiceResult<T>, code: CredentialSe
 
 function fixture(
     platform: NodeJS.Platform = "linux",
-    initialPolicy: CredentialProviderPolicy = "plaintext",
-    writeWindows?: (kind: CredentialKind, id: string, fields: Fields, sid: string) => Promise<void>,
+    initialPolicy: CredentialProviderPolicy = "text",
+    writeWindows?: (kind: CredentialKind, id: string, fields: Fields, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>,
 ) {
-    const stores: Stores = { plaintext: new Map(), windows: new Map(), linux: new Map() }
-    const writes: Array<{ provider: CredentialServiceProvider; kind: CredentialKind; id: string; fields: Fields; expected?: CredentialWritePrecondition; sid?: string }> = []
+    const stores: Stores = { text: new Map(), windows: new Map(), linux: new Map() }
+    const writes: Array<{ provider: CredentialServiceProvider; kind: CredentialKind; id: string; fields: Fields; expected?: CredentialWritePrecondition; sid?: string; pin?: Readonly<WindowsProfilePin> }> = []
     const reads: Array<{ provider: CredentialServiceProvider; kind: CredentialKind; id: string }> = []
     const identities: Array<string | undefined> = []
     let policy = initialPolicy
     let sid = SID
+    const authenticationId = AUTHENTICATION_ID
     const provider = (name: CredentialServiceProvider): CredentialProvider => ({
         async enumerate(kind: CredentialKind): Promise<string[]> {
             return [...stores[name].keys()].filter((key: string): boolean => key.startsWith(`${kind}/`))
@@ -65,34 +73,37 @@ function fixture(
             return fields === undefined ? { status: "missing" as const } : { status: "found" as const, profile: { ...fields } }
         },
     })
-    const plaintext = provider("plaintext")
+    const plaintext = provider("text")
     const linux = provider("linux")
     const windows = provider("windows")
     const service = createCredentialProfileService({
         platform,
         expectedSid: platform === "win32" ? SID : undefined,
         loadPolicy: async (): Promise<CredentialProviderPolicy> => policy,
-        getWindowsIdentity: async (expected?: string): Promise<{ sid: string; account: string }> => {
+        getWindowsIdentity: async (expected?: string): Promise<WindowsProfilePin> => {
             identities.push(expected)
-            return { sid, account: "fixture-account" }
+            return { sid, authenticationId }
         },
         createProvider: async (name: CredentialServiceProvider): Promise<CredentialProvider> =>
-            name === "plaintext" ? plaintext : name === "windows" ? windows : linux,
+            name === "text" ? plaintext : name === "windows" ? windows : linux,
         windowsInventoryComplete: true,
-        writePlaintextAtomic: async (kind, id, fields, expected, expectedSid): Promise<void> => {
-            writes.push({ provider: "plaintext", kind, id, fields: { ...fields }, expected, sid: expectedSid })
-            stores.plaintext.set(`${kind}/${id}`, { ...fields })
+        getWindowsStamp: (result): string | undefined => result.status === "found" ? fixtureStamp(result.profile) : undefined,
+        writePlaintextAtomic: async (kind, id, fields, expected, expectedSid, pin): Promise<void> => {
+            writes.push({ provider: "text", kind, id, fields: { ...fields }, expected, sid: expectedSid, pin })
+            stores.text.set(`${kind}/${id}`, { ...fields })
         },
-        writeWindows: async (kind, id, fields, expectedSid): Promise<void> => {
-            await writeWindows?.(kind, id, { ...fields }, expectedSid)
-            writes.push({ provider: "windows", kind, id, fields: { ...fields }, sid: expectedSid })
+        writeWindows: async (kind, id, fields, pin, expectedStamp): Promise<void> => {
+            const current = stores.windows.get(`${kind}/${id}`)
+            if (expectedStamp !== (current === undefined ? "missing" : fixtureStamp(current))) throw new Error("stamp mismatch")
+            await writeWindows?.(kind, id, { ...fields }, pin, expectedStamp)
+            writes.push({ provider: "windows", kind, id, fields: { ...fields }, sid: pin.sid, pin })
             stores.windows.set(`${kind}/${id}`, { ...fields })
         },
     })
     const makeResolver = (provider: CredentialProviderPolicy) => createCredentialResolver({
         platform,
         provider,
-        providers: { plaintext, "windows-credential-manager": windows, "linux-secret-service": linux },
+        providers: { text: plaintext, windows, linux },
         warn: (): void => {},
     })
     const resolver = makeResolver(initialPolicy)
@@ -104,7 +115,7 @@ function fixture(
 }
 
 async function create(f: ReturnType<typeof fixture>, kind: CredentialKind, id: string, fields: Fields): Promise<CredentialProfileSummary> {
-    return success(await f.service.createCredentialProfile({ kind, id, provider: "plaintext", fields, confirmPlaintext: true }))
+    return success(await f.service.createCredentialProfile({ kind, id, provider: "text", fields, confirmPlaintext: true }))
 }
 
 function updateInput(summary: CredentialProfileSummary, fields: Record<string, unknown>) {
@@ -115,6 +126,103 @@ function updateInput(summary: CredentialProfileSummary, fields: Record<string, u
 }
 
 describe("AutoChamber credential profiles", (): void => {
+    test("reports a canonical create destination using policy and writable inventory", async (): Promise<void> => {
+        expect(success(await fixture("win32", "auto").service.listCredentialProfiles()).createDestination).toBe("windows")
+        expect(success(await fixture("linux", "auto").service.listCredentialProfiles()).createDestination).toBe("text")
+        expect(success(await fixture("darwin", "auto").service.listCredentialProfiles()).createDestination).toBe("text")
+        expect(success(await fixture("linux", "text").service.listCredentialProfiles()).createDestination).toBe("text")
+        expect(success(await fixture("linux", "linux").service.listCredentialProfiles()).createDestination).toBeUndefined()
+        expect(success(await fixture("linux", "windows").service.listCredentialProfiles()).createDestination).toBeUndefined()
+    })
+
+    test("reports no create destination when collision inventory is unavailable", async (): Promise<void> => {
+        const service = createCredentialProfileService({
+            platform: "linux",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "auto",
+            createProvider: async (name): Promise<CredentialProvider> => {
+                if (name === "linux") throw new Error("synthetic unavailable")
+                return { enumerate: async (): Promise<string[]> => [], read: async () => ({ status: "missing" }) }
+            },
+            writePlaintextAtomic: async (): Promise<void> => {},
+        })
+        expect(success(await service.listCredentialProfiles()).createDestination).toBeUndefined()
+    })
+
+    test("reports supported native storage even when Windows identity is unavailable", async (): Promise<void> => {
+        let providerCalls = 0
+        const service = createCredentialProfileService({
+            platform: "win32",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "auto",
+            getWindowsIdentity: async (): Promise<WindowsProfilePin> => { throw new Error("synthetic unavailable") },
+            createProvider: async (): Promise<CredentialProvider> => { providerCalls++; throw new Error("unexpected") },
+        })
+        const result = success(await service.listCredentialProfiles())
+        expect(result.createDestination).toBeUndefined()
+        expect(result.providers.find((item): boolean => item.provider === "windows")).toMatchObject({ supported: true, unavailable: true })
+        expect(result.providers.find((item): boolean => item.provider === "linux")).toMatchObject({ supported: false })
+        expect(providerCalls).toBe(0)
+    })
+
+    test("reports platform support independently from provider availability", async (): Promise<void> => {
+        for (const [platform, supported] of [
+            ["win32", ["windows", "text"]],
+            ["linux", ["linux", "text"]],
+            ["darwin", ["text"]],
+        ] as const) {
+            const providers = success(await fixture(platform, "text").service.listCredentialProfiles()).providers
+            expect(providers.filter((item): boolean => item.supported).map((item): string => item.provider)).toEqual([...supported])
+            expect(providers.find((item): boolean => item.provider === "text")?.unavailable).toBe(false)
+            const native = platform === "win32" ? "windows" : platform === "linux" ? "linux" : undefined
+            if (native) expect(providers.find((item): boolean => item.provider === native)?.unavailable).toBe(true)
+        }
+    })
+
+    test("revalidates the create destination and policy without switching after failure", async (): Promise<void> => {
+        const linux = fixture("linux", "auto")
+        expect(success(await linux.service.listCredentialProfiles()).createDestination).toBe("text")
+        linux.setPolicy("text")
+        expectFailure(await linux.service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "text", expectedPolicy: "auto",
+            fields: { authorization: SECRET }, confirmPlaintext: true,
+        }), "stale_revision")
+        expect(linux.writes).toHaveLength(0)
+
+        const windows = fixture("win32", "auto", async (): Promise<void> => { throw new Error("synthetic failure") })
+        expect(success(await windows.service.listCredentialProfiles()).createDestination).toBe("windows")
+        expectFailure(await windows.service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "text", expectedPolicy: "auto",
+            fields: { authorization: SECRET }, confirmPlaintext: true,
+        }), "provider_unavailable")
+        expectFailure(await windows.service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "windows", expectedPolicy: "auto", fields: { authorization: SECRET },
+        }), "write_failed")
+        expect(windows.writes).toHaveLength(0)
+    })
+
+    test("rejects legacy provider values without writing", async (): Promise<void> => {
+        const f = fixture("linux", "text")
+        for (const provider of ["plaintext", "windows-credential-manager", "linux-secret-service"]) {
+            expectFailure(await f.service.createCredentialProfile({
+                kind: "rest", id: "api", provider, fields: { authorization: SECRET }, confirmPlaintext: true,
+            }), "invalid_request")
+        }
+        expect(f.writes).toHaveLength(0)
+    })
+
+    test("resolves combined REST credentials but does not offer unsafe service writes", async (): Promise<void> => {
+        const f = fixture()
+        const fields = { authorization: `Bearer ${SECRET}`, username: USER, password: SECRET }
+        f.stores.text.set("rest/API", fields)
+        expect((await f.resolver.resolve("rest", "api")).profile).toEqual(fields)
+        const listing = success(await f.service.listCredentialProfiles())
+        expect(listing.profiles[0].configured).toEqual({ authorization: true, username: true, password: true })
+        expect(listing.profiles[0].revision).toBeUndefined()
+        expectFailure(await f.service.createCredentialProfile({
+            kind: "rest", id: "other", provider: "text", fields, confirmPlaintext: true,
+        }), "invalid_request")
+        expect(f.writes).toHaveLength(0)
+    })
+
     test("creates profiles consumed by actual resolver and DB tool factory", async (): Promise<void> => {
         const f = fixture()
         const ssh = { host: "ssh.example.test", username: USER, port: "2200", agent: "fixture-agent", password: SECRET, keyfile: "/fixture/key", keypass: `${SECRET}-key` }
@@ -215,7 +323,7 @@ describe("AutoChamber credential profiles", (): void => {
                 expect(JSON.stringify(output)).not.toContain(Buffer.from(`${USER}:${SECRET}`).toString("base64"))
             }
             f.reads.length = 0
-            const restricted = createAutocodeRestTool(client, fileSystem, f.makeResolver("linux-secret-service"))
+            const restricted = createAutocodeRestTool(client, fileSystem, f.makeResolver("linux"))
             const denied = await restricted.execute({ url: "https://example.test/", method: "GET", rest_key: "token" } as never, createToolContext())
             expect(JSON.stringify(denied)).toContain("Unable to resolve REST authentication credentials.")
             expect(JSON.stringify(denied)).not.toContain(SECRET)
@@ -279,7 +387,7 @@ describe("AutoChamber credential profiles", (): void => {
         f.reads.length = 0
         let dbCalls = 0
         let sshCalls = 0
-        const resolver = f.makeResolver("linux-secret-service")
+        const resolver = f.makeResolver("linux")
         const db = createAutocodeDbSchemasTool({
             credentialResolver: resolver,
             clientFactory: async (): Promise<never> => { dbCalls++; throw new Error("Unexpected DB client") },
@@ -306,7 +414,7 @@ describe("AutoChamber credential profiles", (): void => {
 
     test("validates payloads, consent, normalized collisions and unsafe REST modes", async (): Promise<void> => {
         const f = fixture()
-        const base = { kind: "rest", id: "api", provider: "plaintext", fields: { authorization: SECRET }, confirmPlaintext: true }
+        const base = { kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true }
         const getter = Object.defineProperty({}, "authorization", { enumerable: true, get(): never { throw new Error(SECRET) } })
         for (const input of [
             { ...base, fields: getter }, { ...base, fields: { authorization: SECRET, extra: SECRET } },
@@ -320,7 +428,7 @@ describe("AutoChamber credential profiles", (): void => {
         expect(f.writes).toHaveLength(0)
         await create(f, "ssh", "dev-west", { host: "ssh.example.test", password: SECRET })
         expectFailure(await f.service.createCredentialProfile({
-            kind: "ssh", id: "DEV_WEST", provider: "plaintext", fields: { host: "other", password: SECRET }, confirmPlaintext: true,
+            kind: "ssh", id: "DEV_WEST", provider: "text", fields: { host: "other", password: SECRET }, confirmPlaintext: true,
         }), "duplicate_profile")
     })
 
@@ -334,7 +442,7 @@ describe("AutoChamber credential profiles", (): void => {
         expectFailure(await f.service.updateCredentialProfile({ ...request, confirmPlaintext: false }), "plaintext_confirmation_required")
         const updated = success(await f.service.updateCredentialProfile(request))
         expect(updated.configured.port).toBe(false)
-        expect(f.stores.plaintext.get("ssh/DEV")).toEqual({ host: "ssh.example.test", username: USER, password: `${SECRET}-new` })
+        expect(f.stores.text.get("ssh/DEV")).toEqual({ host: "ssh.example.test", username: USER, password: `${SECRET}-new` })
         expect(f.writes[1].expected).toEqual({ status: "found", profile: { host: "ssh.example.test", username: USER, port: "22", password: SECRET } })
         expect(JSON.stringify(updated)).not.toContain(SECRET)
         expectFailure(await f.service.updateCredentialProfile(request), "stale_revision")
@@ -346,12 +454,12 @@ describe("AutoChamber credential profiles", (): void => {
     test("detects profile and provider mode drift before writing", async (): Promise<void> => {
         const f = fixture()
         const summary = await create(f, "rest", "api", { username: USER, password: SECRET })
-        f.stores.plaintext.set("rest/API", { authorization: `Bearer ${SECRET}` })
+        f.stores.text.set("rest/API", { authorization: `Bearer ${SECRET}` })
         expectFailure(await f.service.updateCredentialProfile(updateInput(summary, { password: { op: "set", value: "new" } })), "stale_revision")
-        f.stores.plaintext.set("rest/API", { username: USER, password: SECRET, authorization: SECRET })
+        f.stores.text.set("rest/API", { username: USER, password: SECRET, authorization: SECRET })
         expectFailure(await f.service.updateCredentialProfile(updateInput(summary, { password: { op: "set", value: "new" } })), "profile_drift")
         f.setPolicy("auto")
-        f.stores.plaintext.set("rest/API", { username: USER, password: SECRET })
+        f.stores.text.set("rest/API", { username: USER, password: SECRET })
         expectFailure(await f.service.updateCredentialProfile(updateInput(summary, { password: { op: "set", value: "new" } })), "stale_revision")
         expect(f.writes).toHaveLength(1)
     })
@@ -359,22 +467,22 @@ describe("AutoChamber credential profiles", (): void => {
     test("auto selects Linux first, blocks shadowed writes, and reports unavailable fallback", async (): Promise<void> => {
         const f = fixture("linux", "auto")
         f.stores.linux.set("rest/API", { authorization: `Bearer ${SECRET}-native` })
-        f.stores.plaintext.set("rest/API", { authorization: `Bearer ${SECRET}-plain` })
+        f.stores.text.set("rest/API", { authorization: `Bearer ${SECRET}-plain` })
         const list = success(await f.service.listCredentialProfiles())
         expect(list.profiles[0]).toMatchObject({ provider: "linux", readOnly: true, unavailable: false })
-        expect((await f.resolver.resolve("rest", "api")).provider).toBe("linux-secret-service")
+        expect((await f.resolver.resolve("rest", "api")).provider).toBe("linux")
         expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "linux", fields: { authorization: SECRET } }), "provider_not_allowed")
-        expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "plaintext", fields: { authorization: SECRET }, confirmPlaintext: true }), "duplicate_profile")
+        expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true }), "duplicate_profile")
         f.stores.linux.clear()
-        expect((await f.resolver.resolve("rest", "api")).provider).toBe("plaintext")
-        expect(success(await f.service.listCredentialProfiles()).profiles[0].provider).toBe("plaintext")
-        const unsupported = fixture("darwin", "linux-secret-service")
+        expect((await f.resolver.resolve("rest", "api")).provider).toBe("text")
+        expect(success(await f.service.listCredentialProfiles()).profiles[0].provider).toBe("text")
+        const unsupported = fixture("darwin", "linux")
         const unsupportedList = success(await unsupported.service.listCredentialProfiles())
         expect(unsupportedList.providers.find((item): boolean => item.provider === "linux")?.unavailable).toBe(true)
-        expectFailure(await unsupported.service.createCredentialProfile({ kind: "rest", id: "api", provider: "plaintext", fields: { authorization: SECRET }, confirmPlaintext: true }), "provider_not_allowed")
+        expectFailure(await unsupported.service.createCredentialProfile({ kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true }), "provider_not_allowed")
         const otherPlatform = fixture("darwin", "auto")
         await create(otherPlatform, "rest", "api", { authorization: SECRET })
-        expect((await otherPlatform.resolver.resolve("rest", "api")).provider).toBe("plaintext")
+        expect((await otherPlatform.resolver.resolve("rest", "api")).provider).toBe("text")
     })
 
     test("unavailable native inventory blocks plaintext mutation and writer failures stay sanitized", async (): Promise<void> => {
@@ -391,32 +499,174 @@ describe("AutoChamber credential profiles", (): void => {
             },
             writePlaintextAtomic: async (): Promise<void> => { throw new Error("unexpected write") },
         })
-        const input = { kind: "rest", id: "api", provider: "plaintext", fields: { authorization: SECRET }, confirmPlaintext: true }
+        const input = { kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true }
         const list = success(await service.listCredentialProfiles())
         expect(list.providers.find((item): boolean => item.provider === "linux")?.unavailable).toBe(true)
         expectFailure(await service.createCredentialProfile(input), "provider_unavailable")
         const failingWriter = createCredentialProfileService({
             platform: "linux",
-            loadPolicy: async (): Promise<CredentialProviderPolicy> => "plaintext",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "text",
             createProvider: async (): Promise<CredentialProvider> => empty,
             writePlaintextAtomic: async (): Promise<void> => { throw new Error(`${USER} ${SECRET}`) },
         })
         expectFailure(await failingWriter.createCredentialProfile(input), "write_failed")
     })
 
-    test("pins Windows identity and passes SID to injected writer; identity drift blocks writes", async (): Promise<void> => {
-        const f = fixture("win32", "windows-credential-manager")
+    test("pins Windows identity and passes full pin to injected writer; identity drift blocks writes", async (): Promise<void> => {
+        const f = fixture("win32", "windows")
         const created = success(await f.service.createCredentialProfile({
             kind: "rest", id: "api", provider: "windows", fields: { authorization: `Bearer ${SECRET}` },
         }))
         expect(created.id).toBe("API")
         expect(f.writes).toMatchObject([{ provider: "windows", kind: "rest", id: "API", sid: SID }])
+        expect(f.writes[0].pin).toEqual({ sid: SID, authenticationId: AUTHENTICATION_ID })
         expect(f.identities.length).toBeGreaterThanOrEqual(3)
         expect(f.identities.every((value): boolean => value === SID)).toBe(true)
         expect(JSON.stringify(created)).not.toContain(SECRET)
         f.setSid("S-1-5-21-456")
         expectFailure(await f.service.updateCredentialProfile(updateInput(created, { authorization: { op: "set", value: "new" } })), "provider_unavailable")
         expect(f.writes).toHaveLength(1)
+    })
+
+    test("Windows update rejects raw-byte drift and missing stamps with unchanged decoded fields", async (): Promise<void> => {
+        const original = '{"version":1,"kind":"rest","fields":{"authorization":"synthetic"}}'
+        const changed = '{ "version": 1, "kind": "rest", "fields": { "authorization": "synthetic" } }'
+        let raw = original
+        let reads = 0
+        let changeAt = 0
+        let provideStamp = true
+        let writes = 0
+        const stamps = new WeakMap<object, string>()
+        const provider: CredentialProvider = {
+            async enumerate(kind): Promise<string[]> { return kind === "rest" ? ["API"] : [] },
+            async read(kind, id): Promise<CredentialReadResult> {
+                if (kind !== "rest" || id !== "API") return { status: "missing" }
+                if (++reads === changeAt) raw = changed
+                const result = { status: "found" as const, profile: (JSON.parse(raw) as { fields: Fields }).fields }
+                stamps.set(result, createHash("sha256").update(raw).digest("hex").toUpperCase())
+                return result
+            },
+        }
+        const service = createCredentialProfileService({
+            platform: "win32",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "windows",
+            getWindowsIdentity: async (): Promise<WindowsProfilePin> => ({ sid: SID, authenticationId: AUTHENTICATION_ID }),
+            createProvider: async (): Promise<CredentialProvider> => provider,
+            windowsInventoryComplete: true,
+            getWindowsStamp: (result): string | undefined => provideStamp ? stamps.get(result) : undefined,
+            writeWindows: async (): Promise<void> => { writes++ },
+        })
+        const summary = success(await service.listCredentialProfiles()).profiles[0]
+        const request = { kind: "rest", id: "api", provider: "windows", revision: summary.revision, confirm: true,
+            fields: { authorization: { op: "set", value: "replacement" } } }
+        changeAt = reads + 2
+        expectFailure(await service.updateCredentialProfile(request), "stale_revision")
+        raw = original
+        changeAt = 0
+        provideStamp = false
+        expectFailure(await service.updateCredentialProfile(request), "provider_unavailable")
+        expect(writes).toBe(0)
+    })
+
+    test("same-SID session drift blocks writes before dispatch and is detected after dispatch", async (): Promise<void> => {
+        for (const providerName of ["windows", "text"] as const) {
+            for (const drift of ["before", "after"] as const) {
+                let authenticationId = AUTHENTICATION_ID
+                let identities = 0
+                let writes = 0
+                const stored = new Map<string, Fields>()
+                const provider: CredentialProvider = {
+                    async enumerate(): Promise<string[]> { return [...stored.keys()] },
+                    async read(_kind, id) {
+                        const profile = stored.get(id)
+                        return profile === undefined ? { status: "missing" as const } : { status: "found" as const, profile }
+                    },
+                }
+                const changed = "0000000000000002"
+                const service = createCredentialProfileService({
+                    platform: "win32",
+                    expectedSid: SID,
+                    loadPolicy: async (): Promise<CredentialProviderPolicy> =>
+                        providerName,
+                    getWindowsIdentity: async (): Promise<WindowsProfilePin> => {
+                        identities++
+                        if (drift === "before" && identities === 2) authenticationId = changed
+                        return { sid: SID, authenticationId }
+                    },
+                    createProvider: async (_name, expectedSid, pin): Promise<CredentialProvider> => {
+                        expect(expectedSid).toBe(SID)
+                        expect(pin).toEqual({ sid: SID, authenticationId: AUTHENTICATION_ID })
+                        expect(Object.isFrozen(pin)).toBe(true)
+                        return provider
+                    },
+                    windowsInventoryComplete: true,
+                    writeWindows: async (_kind, id, fields, pin): Promise<void> => {
+                        expect(pin).toEqual({ sid: SID, authenticationId: AUTHENTICATION_ID })
+                        expect(Object.isFrozen(pin)).toBe(true)
+                        writes++
+                        stored.set(id, { ...fields })
+                        if (drift === "after") authenticationId = changed
+                    },
+                    writePlaintextAtomic: async (_kind, id, fields, _expected, expectedSid, pin): Promise<void> => {
+                        expect(expectedSid).toBe(SID)
+                        expect(pin).toEqual({ sid: SID, authenticationId: AUTHENTICATION_ID })
+                        expect(Object.isFrozen(pin)).toBe(true)
+                        writes++
+                        stored.set(id, { ...fields })
+                        if (drift === "after") authenticationId = changed
+                    },
+                })
+                const result = await service.createCredentialProfile({
+                    kind: "rest", id: "api", provider: providerName,
+                    fields: { authorization: "synthetic" }, confirmPlaintext: true,
+                })
+                expectFailure(result, "provider_unavailable")
+                expect(writes).toBe(drift === "before" ? 0 : 1)
+                expect(JSON.stringify(result)).not.toContain(AUTHENTICATION_ID)
+            }
+        }
+    })
+
+    test("missing Windows session pin blocks injected providers and writers", async (): Promise<void> => {
+        for (const pin of [{ sid: SID }, { sid: SID, authenticationId: "" }] as WindowsProfilePin[]) {
+            let calls = 0
+            const service = createCredentialProfileService({
+                platform: "win32",
+                loadPolicy: async (): Promise<CredentialProviderPolicy> => "windows",
+                getWindowsIdentity: async (): Promise<WindowsProfilePin> => pin,
+                createProvider: async (): Promise<CredentialProvider> => { calls++; throw new Error("unexpected") },
+                windowsInventoryComplete: true,
+                writeWindows: async (): Promise<void> => { calls++ },
+            })
+            expectFailure(await service.createCredentialProfile({
+                kind: "rest", id: "api", provider: "windows", fields: { authorization: "synthetic" },
+            }), "provider_unavailable")
+            expect(calls).toBe(0)
+        }
+    })
+
+    test("unverified Windows inventory blocks both native and plaintext writes", async (): Promise<void> => {
+        let writes = 0
+        const empty: CredentialProvider = {
+            async enumerate(): Promise<string[]> { return [] },
+            async read(): Promise<{ status: "missing" }> { return { status: "missing" } },
+        }
+        const service = createCredentialProfileService({
+            platform: "win32",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "auto",
+            getWindowsIdentity: async (): Promise<WindowsProfilePin> => ({ sid: SID, authenticationId: AUTHENTICATION_ID }),
+            createProvider: async (): Promise<CredentialProvider> => empty,
+            writeWindows: async (): Promise<void> => { writes++ },
+            writePlaintextAtomic: async (): Promise<void> => { writes++ },
+        })
+        const listing = success(await service.listCredentialProfiles())
+        expect(listing.providers.find((item): boolean => item.provider === "windows")?.unavailable).toBe(true)
+        for (const provider of ["windows", "text"] as const) {
+            expectFailure(await service.createCredentialProfile({
+                kind: "rest", id: "api", provider, fields: { authorization: SECRET }, confirmPlaintext: true,
+            }), "provider_unavailable")
+        }
+        expect(writes).toBe(0)
     })
 
     test.skipIf(process.platform !== "win32")("Windows fake transport sends pinned SID and payload over stdin, not argv", async (): Promise<void> => {
@@ -451,11 +701,12 @@ describe("AutoChamber credential profiles", (): void => {
             setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => setTimeout(callback, milliseconds),
             clearTimer: (timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer),
         })
-        const f = fixture("win32", "windows-credential-manager", async (kind, id, fields, sid): Promise<void> => {
+        const f = fixture("win32", "windows", async (kind, id, fields, pin): Promise<void> => {
+            expect(pin).toEqual({ sid: SID, authenticationId: AUTHENTICATION_ID })
             await operation({
                 operation: "write", target: `AutoCode/v1/${kind}/${id}`,
                 payload: serializeCredentialEnvelope(kind, fields),
-            }, { expectedSid: sid })
+            }, { expectedSid: pin.sid })
         })
         success(await f.service.createCredentialProfile({
             kind: "rest", id: "api", provider: "windows", fields: { username: USER, password: SECRET },

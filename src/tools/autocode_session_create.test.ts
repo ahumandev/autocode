@@ -195,7 +195,7 @@ describe("autocode_session_create tool", () => {
 			session_id: "destination/session",
 			session_title: "Research topic (auto)",
 			message:
-				"Created new session for auto: Research topic (auto) (destination/session). Handoff registered.",
+				"Created new session for auto: [Research topic (auto)](http://127.0.0.1:3000?session=destination%2Fsession). Handoff registered.",
 		});
 
 		await Promise.all([
@@ -248,126 +248,31 @@ describe("autocode_session_create tool", () => {
 		coordinator.dispose();
 	});
 
-	test("uses canonical trailing-slash-free server URL key from live server URL", async () => {
-		const destinationSessionID = "destination-session";
-		let runtimeServerUrl: URL | undefined = new URL("http://127.0.0.1:4200/");
-		let browserOrigin: string | undefined = "http://127.0.0.1:3200";
-		const client = createMockClient({
-			baseUrl: "http://stale-client.test:3000",
-			createResponse: { data: { id: destinationSessionID } },
-		});
-		const coordinator = createPendingAgentRestartCoordinator();
-		const sessionTool = createAutocodeSessionCreateTool(
-			client,
-			coordinator,
-			undefined,
-			() => runtimeServerUrl,
-			() => browserOrigin,
+	test("uses configured create_url for the linked title", async () => {
+		writeFileSync(
+			join(worktree, ".opencode", "autocode.jsonc"),
+			JSON.stringify({
+				autocode: {
+					tiers: { balanced: { model: "anthropic/claude-sonnet-4-5" } },
+					session: { create_url: "https://chamber.example/open?session=" },
+				},
+			}),
 		);
-
-		runtimeServerUrl = new URL("http://127.0.0.1:4300/");
-		browserOrigin = "http://127.0.0.1:3300/browser";
+		const client = createMockClient();
+		const coordinator = createPendingAgentRestartCoordinator();
 		const result = parseToolResult(
-			await sessionTool.execute(
+			await createAutocodeSessionCreateTool(client, coordinator).execute(
 				{ prompt: "Continue", agent: "assist" },
 				createToolContext(),
 			),
 		);
-
-		const link = (result.message as string).match(/\]\(([^)]+)\)/)?.[1];
-		expect(link).toBeDefined();
-		const sessionUrl = new URL(link as string);
-		const encodedServerUrl = sessionUrl.pathname.split("/")[2];
-		const expectedEncodedServerUrl = Buffer.from(
-			"http://127.0.0.1:4300",
-			"utf8",
-		).toString("base64url");
-
-		expect(link).toBe(
-			`http://127.0.0.1:3300/server/${expectedEncodedServerUrl}/session/${destinationSessionID}`,
-		);
-		expect(sessionUrl.origin).toBe("http://127.0.0.1:3300");
-		expect(Buffer.from(encodedServerUrl, "base64url").toString("utf8")).toBe(
-			"http://127.0.0.1:4300",
-		);
-		expect(sessionUrl.pathname).toBe(
-			`/server/${encodedServerUrl}/session/${destinationSessionID}`,
-		);
+		expect(result).toMatchObject({
+			session_id: "destination/session",
+			session_title: "Source session (assist)",
+			message: "Created new session for assist: [Source session (assist)](https://chamber.example/open?session=destination%2Fsession). Handoff registered.",
+		});
 		coordinator.dispose();
 	});
-
-	test("uses runtime server URL before AUTOCODE_WEB_URL browser origin", async () => {
-		const previousServerUrl = process.env.AUTOCODE_WEB_URL;
-		process.env.AUTOCODE_WEB_URL = "http://127.0.0.1:4500/";
-		const coordinator = createPendingAgentRestartCoordinator();
-
-		try {
-			const client = createMockClient({
-				createResponse: { data: { id: "destination-session" } },
-			});
-			const result = parseToolResult(
-				await createAutocodeSessionCreateTool(
-					client,
-					coordinator,
-					undefined,
-					() => new URL("http://127.0.0.1:4444/"),
-					() => new URL("http://127.0.0.1:3333/"),
-				).execute(
-					{ prompt: "Continue", agent: "assist" },
-					createToolContext(),
-				),
-			);
-			const encodedServerUrl = Buffer.from(
-				"http://127.0.0.1:4444",
-				"utf8",
-			).toString("base64url");
-
-			expect(result.message).toContain(
-				`http://127.0.0.1:4500/server/${encodedServerUrl}/session/destination-session`,
-			);
-		} finally {
-			coordinator.dispose();
-			if (previousServerUrl === undefined) delete process.env.AUTOCODE_WEB_URL;
-			else process.env.AUTOCODE_WEB_URL = previousServerUrl;
-		}
-	});
-
-	test.each([undefined, "not a URL"])(
-		"falls back to server origin when browser origin is %p",
-		async (browserOrigin) => {
-			const destinationSessionID = "destination-session";
-			const serverUrl = new URL("http://127.0.0.1:4300/");
-			const client = createMockClient({
-				createResponse: { data: { id: destinationSessionID } },
-			});
-			const coordinator = createPendingAgentRestartCoordinator();
-			const sessionTool = createAutocodeSessionCreateTool(
-				client,
-				coordinator,
-				undefined,
-				() => serverUrl,
-				() => browserOrigin,
-			);
-
-			const result = parseToolResult(
-				await sessionTool.execute(
-					{ prompt: "Continue", agent: "assist" },
-					createToolContext(),
-				),
-			);
-
-			const link = (result.message as string).match(/\]\(([^)]+)\)/)?.[1];
-			const encodedServerUrl = Buffer.from(
-				"http://127.0.0.1:4300",
-				"utf8",
-			).toString("base64url");
-
-			expect(link).toBe(
-				`http://127.0.0.1:4300/server/${encodedServerUrl}/session/${destinationSessionID}`,
-			);
-			coordinator.dispose();
-		},
-	);
 
 	test("cleans destination when handoff registration fails", async () => {
 		const client = createMockClient();

@@ -213,6 +213,14 @@ describe("agent policies", () => {
         expect(permissionEffect(agents.auto?.permissions, "subagent", "execute-code")).toBe("deny")
     })
 
+    test("session handoff prompts reuse the session tool's exact link", () => {
+        const agents = buildV2Agents(createPlatformCapabilities("linux"), {}, undefined, configuredManagedAgentTiers)
+        for (const agent of [agents.auto, agents.design]) {
+            expect(agent?.prompt).toContain("include the exact Markdown link from the tool response's `message`")
+            expect(agent?.prompt).toContain("never reconstruct the URL from the session ID or append a path")
+        }
+    })
+
     test("registered delegation prompts and browser description use returned V2 session IDs", () => {
         const agents = buildV2Agents(createPlatformCapabilities("linux"))
 
@@ -523,6 +531,8 @@ describe("agent policies", () => {
         const projectDirectory = join(root, "project")
         const docs = join(projectDirectory, "docs")
         const external = join(root, "external.md")
+        const previousConfig = process.env.OPENCODE_CONFIG_DIR
+        process.env.OPENCODE_CONFIG_DIR = join(root, "config")
         mkdirSync(docs, { recursive: true })
         writeFileSync(external, "# External\n")
 
@@ -551,6 +561,8 @@ describe("agent policies", () => {
             expect(blockedRead.error).toContain("External access denied")
             expect(readFileSync(external, "utf8")).toBe("# External\n")
         } finally {
+            if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
+            else process.env.OPENCODE_CONFIG_DIR = previousConfig
             rmSync(root, { recursive: true, force: true })
         }
     })

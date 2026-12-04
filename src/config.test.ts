@@ -62,6 +62,36 @@ function getTaskPermissionRule(permission: unknown, key: string): unknown {
     return typeof task === "object" && task !== null ? (task as Record<string, unknown>)[key] : undefined
 }
 
+describe("session config", () => {
+    test("defaults and advertises the session create URL", async () => {
+        const files: Record<string, string> = {}
+        const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files))
+
+        expect(result.session.create_url).toBe("http://127.0.0.1:3000?session=")
+        expect(JSON.parse(files[globalAutocodeConfigPath()]).autocode.session.create_url).toBe("http://127.0.0.1:3000?session=")
+
+        const existing = await loadAutocodeConfig("/wt", "/wt", makeFs({
+            [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { skills: {} } }),
+        }))
+        expect(existing.session.create_url).toBe("http://127.0.0.1:3000?session=")
+    })
+
+    test("applies session URL precedence and ignores invalid overrides", async () => {
+        const worktree = resolve("/wt")
+        const project = resolve("/wt/packages/app")
+        const files = {
+            [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { skills: {}, session: { create_url: "https://global/?session=" } } }),
+            [localAutocodeConfigPath(worktree)]: JSON.stringify({ autocode: { session: { create_url: "https://worktree/?session=" } } }),
+            [localAutocodeConfigPath(project)]: JSON.stringify({ autocode: { session: { create_url: "https://project/?session=" } } }),
+        }
+        expect((await loadAutocodeConfig(worktree, project, makeFs(files))).session.create_url).toBe("https://project/?session=")
+        for (const value of [null, 42, "", "  "]) {
+            files[localAutocodeConfigPath(project)] = JSON.stringify({ autocode: { session: { create_url: value } } })
+            expect((await loadAutocodeConfig(worktree, project, makeFs(files))).session.create_url).toBe("https://worktree/?session=")
+        }
+    })
+})
+
 describe("memory config", () => {
     test("creates and advertises the default memory directory", async () => {
         const files: Record<string, string> = {}
@@ -720,7 +750,7 @@ describe("model tier config", () => {
         expect(result.tiers.spy).toEqual({ model: "openai/gpt-spy" })
     })
 
-    test("loadAutocodeConfig accepts legacy spy model and variant aliases", async () => {
+    test("loadAutocodeConfig ignores legacy spy model and variant aliases", async () => {
         const result = await loadAutocodeConfig("/wt", "/wt", makeFs({
             [localAutocodeConfigPath("/wt")]: JSON.stringify({
                 autocode: {
@@ -730,7 +760,40 @@ describe("model tier config", () => {
             }),
         }))
 
-        expect(result.tiers.spy).toEqual({ model: "openai/gpt-spy", variant: "strict" })
+        expect(result.tiers.spy).toBeUndefined()
+    })
+
+    test("ignores legacy-only tier maps for all seven tiers without rewriting them", async () => {
+        const tiers = ["cheap", "fast", "operator", "context", "balanced", "smart", "spy"] as const
+        const model = Object.fromEntries(tiers.map((tier) => [tier, `legacy/${tier}`]))
+        const variant = Object.fromEntries(tiers.map((tier) => [tier, `legacy-${tier}`]))
+        const global = JSON.stringify({ autocode: { skills: {}, model, variant } })
+        const local = JSON.stringify({ autocode: { model, variant } })
+        const files = { [globalAutocodeConfigPath()]: global, [localAutocodeConfigPath("/wt")]: local }
+        const written: string[] = []
+
+        const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files, [], [], written))
+
+        expect(result.tiers).toEqual({})
+        expect(files[globalAutocodeConfigPath()]).toBe(global)
+        expect(files[localAutocodeConfigPath("/wt")]).toBe(local)
+        expect(written).toEqual([])
+    })
+
+    test("merges modern direct and named fields across layers despite legacy keys", async () => {
+        const files = {
+            [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { skills: {}, model: { cheap: "legacy/global" },
+                tiers: { cheap: { model: "direct/global" }, ready: { fast: { model: "named/fast" } } } } }),
+            [localAutocodeConfigPath("/wt")]: JSON.stringify({ autocode: { variant: { cheap: "legacy" },
+                tiers: { cheap: { variant: "direct-variant" }, ready: { fast: { variant: "named-variant" } } } } }),
+            [localAutocodeConfigPath("/wt/app")]: JSON.stringify({ autocode: { tier: "ready", model: { fast: "legacy/fast" } } }),
+        }
+        const result = await loadAutocodeConfig("/wt", "/wt/app", makeFs(files))
+
+        expect(result.tiers).toEqual({
+            cheap: { model: "direct/global", variant: "direct-variant" },
+            fast: { model: "named/fast", variant: "named-variant" },
+        })
     })
 
     test("loadAutocodeConfig reapplies selected provider tiers after direct merges", async () => {
@@ -768,9 +831,9 @@ describe("model tier config", () => {
 })
 
 describe("credential config policy", () => {
-    const providers = ["auto", "windows-credential-manager", "linux-secret-service", "plaintext"] as const
+    const providers = ["auto", "text", "windows", "linux"] as const
     const canary = "credential-policy-canary-never-echo"
-    const invalidGlobalPolicyMessage = "autocode: invalid global autocode.jsonc credentials policy; supported top-level credentials.provider values: auto, windows-credential-manager, linux-secret-service, plaintext"
+    const invalidGlobalPolicyMessage = "autocode: invalid global autocode.jsonc credentials policy; supported top-level credentials.provider values: auto, text, windows, linux"
     const nestedGlobalPolicyMessage = "autocode: global autocode.jsonc does not support autocode.credentials; move policy to top-level credentials.provider."
     const ignoredPolicyLocations = ["root", "nested", "both"] as const
     const worktree = resolve("/wt")
@@ -797,6 +860,9 @@ describe("credential config policy", () => {
     ]
     const invalidCredentials: [string, unknown][] = [
         ["native provider", { provider: "native" }],
+        ["legacy plaintext provider", { provider: "plaintext" }],
+        ["legacy Windows provider", { provider: "windows-credential-manager" }],
+        ["legacy Linux provider", { provider: "linux-secret-service" }],
         ["null provider", { provider: null }],
         ["empty provider", { provider: "" }],
         ["number provider", { provider: 42 }],
@@ -825,7 +891,7 @@ describe("credential config policy", () => {
         ["direct tiers", { tiers: { spy: { model: "global/spy", variant: "global" } } }, { spy: { model: "global/spy", variant: "global" } }],
         ["selected provider tiers", { tier: "configured", tiers: { configured: { spy: { model: "global/spy", variant: "global" } } } }, { spy: { model: "global/spy", variant: "global" } }],
         ["tier-only selection", { tier: "configured" }, { spy: { model: "opencode/spy", variant: "opencode" } }],
-        ["legacy aliases", { model: { spy: "legacy/spy" }, variant: { spy: "legacy" } }, { spy: { model: "legacy/spy", variant: "legacy" } }],
+        ["legacy aliases", { model: { spy: "legacy/spy" }, variant: { spy: "legacy" } }, {}],
     ]
 
     async function withCredentialFixture(run: (project: string) => Promise<void>): Promise<void> {

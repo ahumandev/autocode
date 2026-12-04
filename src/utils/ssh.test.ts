@@ -2,7 +2,9 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { EventEmitter } from "node:events"
 import type { ConnectConfig, FileEntryWithStats, Stats } from "ssh2"
 import {
+    DEFAULT_SSH_COMMAND_TIMEOUT_MS,
     DEFAULT_SSH_IDLE_TIMEOUT_MS,
+    DEFAULT_SSH_MAX_OUTPUT_BYTES,
     SshConnectionPool,
     createSshToolAbortResponse,
     createSshToolErrorResponse,
@@ -25,6 +27,7 @@ import {
     type SshResolvedConfig,
 } from "./ssh"
 import { LocalSshServer, localSshCredentials } from "./ssh.test_helper"
+import * as sshDefaults from "./ssh_defaults"
 
 class FakeChannel extends EventEmitter implements SshChannelLike {
     stderr = new EventEmitter()
@@ -140,6 +143,15 @@ function createFakeSftp(options?: { fail?: keyof SftpLike }): SftpLike {
 }
 
 describe("ssh utils", () => {
+    test("exports shared SSH defaults", () => {
+        expect(sshDefaults.DEFAULT_SSH_IDLE_TIMEOUT_MS).toBe(300000)
+        expect(sshDefaults.DEFAULT_SSH_COMMAND_TIMEOUT_MS).toBe(30000)
+        expect(sshDefaults.DEFAULT_SSH_MAX_OUTPUT_BYTES).toBe(65536)
+        expect(DEFAULT_SSH_IDLE_TIMEOUT_MS).toBe(sshDefaults.DEFAULT_SSH_IDLE_TIMEOUT_MS)
+        expect(DEFAULT_SSH_COMMAND_TIMEOUT_MS).toBe(sshDefaults.DEFAULT_SSH_COMMAND_TIMEOUT_MS)
+        expect(DEFAULT_SSH_MAX_OUTPUT_BYTES).toBe(sshDefaults.DEFAULT_SSH_MAX_OUTPUT_BYTES)
+    })
+
     test("parseSshHostPort parses host formats and rejects invalid values", () => {
         expect(parseSshHostPort("example.com")).toEqual({ host: "example.com", port: 22 })
         expect(parseSshHostPort("example.com:2222")).toEqual({ host: "example.com", port: 2222 })

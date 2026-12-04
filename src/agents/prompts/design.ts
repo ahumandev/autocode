@@ -199,6 +199,7 @@ Success must address original PROBLEMS
         * "🤖 Execute Autonomously" -> agent="auto"
         * "🧑‍💻 Execute Interactively" -> agent="assist"
         * "👨 Execute Manually" -> agent="advise"
+      On success, include the exact Markdown link from the tool response's \`message\` in your response; never reconstruct the URL from the session ID or append a path.
    
 ---
 

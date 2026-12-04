@@ -21,7 +21,7 @@ const SECRET = "resolver-test-secret-canary"
 const PROFILE_ID = " resolver_secret_2 "
 const NORMALIZED_ID = "RESOLVER_SECRET_2"
 const kinds: CredentialKind[] = ["ssh", "db", "rest"]
-const providerNames: Exclude<CredentialProviderName, "linux-secret-service">[] = ["windows-credential-manager", "plaintext"]
+const providerNames: Exclude<CredentialProviderName, "linux">[] = ["windows", "text"]
 const softStatuses: ("missing" | "incomplete" | "unavailable")[] = ["missing", "incomplete", "unavailable"]
 const profiles: CredentialProfileMap = {
     ssh: { host: "plaintext.example.test" },
@@ -81,7 +81,7 @@ async function expectNativeFailure(
     const onSource = mock((_source: CredentialSource): void => {})
     const warn = mock((_message: string): void => {})
     const resolver = createCredentialResolver({
-        providers: { "windows-credential-manager": native, plaintext },
+        providers: { windows: native, text: plaintext },
         onSource,
         warn,
     })
@@ -106,20 +106,20 @@ describe("credential resolver on Windows", (): void => {
                 const onSource = mock((_source: CredentialSource): void => {})
                 const warn = mock((_message: string): void => {})
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext },
+                    providers: { windows: native, text: plaintext },
                     provider: policy,
                     onSource,
                     warn,
                 })
 
                 expect(await resolver.resolve("ssh", PROFILE_ID)).toEqual({
-                    kind: "ssh", provider: "windows-credential-manager", profile,
+                    kind: "ssh", provider: "windows", profile,
                 })
                 expect(native.read).toHaveBeenCalledTimes(1)
                 expect(native.read).toHaveBeenCalledWith("ssh", NORMALIZED_ID)
                 expect(plaintext.read).not.toHaveBeenCalled()
                 expect(onSource).toHaveBeenCalledTimes(1)
-                expect(onSource).toHaveBeenCalledWith({ kind: "ssh", provider: "windows-credential-manager" })
+                expect(onSource).toHaveBeenCalledWith({ kind: "ssh", provider: "windows" })
                 expect(warn).not.toHaveBeenCalled()
             })
         }
@@ -132,18 +132,18 @@ describe("credential resolver on Windows", (): void => {
                     const onSource = mock((_source: CredentialSource): void => {})
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
-                        providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                        providers: { windows: native, text: plaintext }, onSource, warn,
                     })
 
                     expect(await resolver.resolve(kind, PROFILE_ID)).toEqual({
-                        kind, provider: "plaintext", profile: profiles[kind],
+                        kind, provider: "text", profile: profiles[kind],
                     })
                     expect(native.read).toHaveBeenCalledTimes(1)
                     expect(native.read).toHaveBeenCalledWith(kind, NORMALIZED_ID)
                     expect(plaintext.read).toHaveBeenCalledTimes(1)
                     expect(plaintext.read).toHaveBeenCalledWith(kind, NORMALIZED_ID)
                     expect(onSource).toHaveBeenCalledTimes(1)
-                    expect(onSource).toHaveBeenCalledWith({ kind, provider: "plaintext" })
+                    expect(onSource).toHaveBeenCalledWith({ kind, provider: "text" })
                     expect(warn).toHaveBeenCalledTimes(1)
                     expect(warn).toHaveBeenCalledWith(PLAINTEXT_CREDENTIAL_WARNING)
                 })
@@ -168,11 +168,11 @@ describe("credential resolver on Windows", (): void => {
                 const plaintext = providerReturning({ status: "found", profile: profiles[kind] })
                 const warn = mock((_message: string): void => {})
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext }, warn,
+                    providers: { windows: native, text: plaintext }, warn,
                 })
 
                 const result = await resolver.resolve(kind, PROFILE_ID)
-                expect(result).toEqual({ kind, provider: "plaintext", profile: profiles[kind] })
+                expect(result).toEqual({ kind, provider: "text", profile: profiles[kind] })
                 expect(result.profile).not.toBe(profiles[kind])
                 expect(JSON.stringify(profile)).toBe(original)
                 expect(native.read).toHaveBeenCalledTimes(1)
@@ -190,7 +190,7 @@ describe("credential resolver on Windows", (): void => {
             const onSource = mock((_source: CredentialSource): void => {})
             const warn = mock((_message: string): void => {})
             const resolver = createCredentialResolver({
-                providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                providers: { windows: native, text: plaintext }, onSource, warn,
             })
 
             await expectCredentialError((): Promise<unknown> => resolver.resolve("rest", PROFILE_ID), "incomplete")
@@ -203,10 +203,10 @@ describe("credential resolver on Windows", (): void => {
         test("absent native provider falls back to supplied plaintext only", async (): Promise<void> => {
             const plaintext = providerReturning({ status: "found", profile: profiles.db })
             const warn = mock((_message: string): void => {})
-            const resolver = createCredentialResolver({ providers: { plaintext }, warn })
+            const resolver = createCredentialResolver({ providers: { text: plaintext }, warn })
 
             expect(await resolver.resolve("db", PROFILE_ID)).toEqual({
-                kind: "db", provider: "plaintext", profile: profiles.db,
+                kind: "db", provider: "text", profile: profiles.db,
             })
             expect(plaintext.read).toHaveBeenCalledTimes(1)
             expect(plaintext.read).toHaveBeenCalledWith("db", NORMALIZED_ID)
@@ -226,7 +226,7 @@ describe("credential resolver on Windows", (): void => {
                 const plaintext = providerReturning({ status: "found", profile: profiles[kind] })
                 const warn = mock((_message: string): void => {})
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext }, warn,
+                    providers: { windows: native, text: plaintext }, warn,
                 })
 
                 await resolver.resolve(kind, id)
@@ -259,7 +259,7 @@ describe("credential resolver on Windows", (): void => {
                     const onSource = mock((_source: CredentialSource): void => {})
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
-                        providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                        providers: { windows: native, text: plaintext }, onSource, warn,
                     })
 
                     await expectCredentialError((): Promise<unknown> => resolver.resolve(kind, id as string), "invalid")
@@ -276,7 +276,7 @@ describe("credential resolver on Windows", (): void => {
             test(`${kind} rejects hyphenated IDs before reads`, async (): Promise<void> => {
                 const native = providerReturning({ status: "missing" })
                 const plaintext = providerReturning({ status: "found", profile: profiles[kind] })
-                const resolver = createCredentialResolver({ providers: { "windows-credential-manager": native, plaintext } })
+                const resolver = createCredentialResolver({ providers: { windows: native, text: plaintext } })
 
                 await expectCredentialError((): Promise<unknown> => resolver.resolve(kind, "qa-web"), "invalid")
                 expect(native.read).not.toHaveBeenCalled()
@@ -289,7 +289,7 @@ describe("credential resolver on Windows", (): void => {
             test(`rejects invalid kind ${String(kind)} before reads`, async (): Promise<void> => {
                 const native = providerReturning({ status: "missing" })
                 const plaintext = providerReturning({ status: "found", profile: profiles.ssh })
-                const resolver = createCredentialResolver({ providers: { "windows-credential-manager": native, plaintext } })
+                const resolver = createCredentialResolver({ providers: { windows: native, text: plaintext } })
 
                 await expectCredentialError(
                     (): Promise<unknown> => resolver.resolve(kind as CredentialKind, PROFILE_ID), "invalid",
@@ -305,7 +305,7 @@ describe("credential resolver on Windows", (): void => {
                 const native = providerReturning({ status: "missing" })
                 const plaintext = providerReturning({ status: "found", profile: profiles.ssh })
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext },
+                    providers: { windows: native, text: plaintext },
                     provider: policy as CredentialProviderPolicy,
                 })
 
@@ -324,8 +324,8 @@ describe("credential resolver on Windows", (): void => {
                     const plaintext = providerReturning({ status: "found", profile: profiles[kind] })
                     const onSource = mock((_source: CredentialSource): void => {})
                     const warn = mock((_message: string): void => {})
-                    const providers = { "windows-credential-manager": native, plaintext }
-                    const other = provider === "plaintext" ? native : plaintext
+                    const providers = { windows: native, text: plaintext }
+                    const other = provider === "text" ? native : plaintext
                     const resolver = createCredentialResolver({ providers, provider, onSource, warn })
 
                     expect(await resolver.resolve(kind, PROFILE_ID)).toEqual({ kind, provider, profile: profiles[kind] })
@@ -334,8 +334,8 @@ describe("credential resolver on Windows", (): void => {
                     expect(other.read).not.toHaveBeenCalled()
                     expect(onSource).toHaveBeenCalledTimes(1)
                     expect(onSource).toHaveBeenCalledWith({ kind, provider })
-                    expect(warn).toHaveBeenCalledTimes(provider === "plaintext" ? 1 : 0)
-                    if (provider === "plaintext") {
+                    expect(warn).toHaveBeenCalledTimes(provider === "text" ? 1 : 0)
+                    if (provider === "text") {
                         expect(warn).toHaveBeenCalledWith(PLAINTEXT_CREDENTIAL_WARNING)
                     }
                 })
@@ -347,8 +347,8 @@ describe("credential resolver on Windows", (): void => {
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
                         providers: {
-                            "windows-credential-manager": provider === "plaintext" ? other : selected,
-                            plaintext: provider === "plaintext" ? selected : other,
+                            windows: provider === "text" ? other : selected,
+                            text: provider === "text" ? selected : other,
                         },
                         provider, onSource, warn,
                     })
@@ -370,8 +370,8 @@ describe("credential resolver on Windows", (): void => {
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
                         providers: {
-                            "windows-credential-manager": provider === "plaintext" ? other : selected,
-                            plaintext: provider === "plaintext" ? selected : other,
+                            windows: provider === "text" ? other : selected,
+                            text: provider === "text" ? selected : other,
                         },
                         provider, onSource, warn,
                     })
@@ -390,7 +390,7 @@ describe("credential resolver on Windows", (): void => {
                 const warn = mock((_message: string): void => {})
                 const onSource = mock((_source: CredentialSource): void => {})
                 const resolver = createCredentialResolver({
-                    providers: provider === "plaintext" ? { "windows-credential-manager": other } : { plaintext: other },
+                    providers: provider === "text" ? { windows: other } : { text: other },
                     provider, onSource, warn,
                 })
 
@@ -407,8 +407,8 @@ describe("credential resolver on Windows", (): void => {
             const onSource = mock((_source: CredentialSource): void => {})
             const warn = mock((_message: string): void => {})
             const resolver = createCredentialResolver({
-                providers: { "windows-credential-manager": native, plaintext },
-                provider: "linux-secret-service",
+                providers: { windows: native, text: plaintext },
+                provider: "linux",
                 platform: "win32",
                 onSource,
                 warn,
@@ -444,12 +444,12 @@ describe("credential resolver on Windows", (): void => {
             const cases: {
                 name: string
                 policy: CredentialProviderPolicy
-                provider: Exclude<CredentialProviderName, "linux-secret-service">
+                provider: Exclude<CredentialProviderName, "linux">
             }[] = [
-                { name: "auto native failure stops before plaintext", policy: "auto", provider: "windows-credential-manager" },
-                { name: "auto plaintext failure stops after native miss", policy: "auto", provider: "plaintext" },
-                { name: "pinned native failure cannot downgrade", policy: "windows-credential-manager", provider: "windows-credential-manager" },
-                { name: "pinned plaintext failure cannot fall back", policy: "plaintext", provider: "plaintext" },
+                { name: "auto native failure stops before plaintext", policy: "auto", provider: "windows" },
+                { name: "auto plaintext failure stops after native miss", policy: "auto", provider: "text" },
+                { name: "pinned native failure cannot downgrade", policy: "windows", provider: "windows" },
+                { name: "pinned plaintext failure cannot fall back", policy: "text", provider: "text" },
             ]
             for (const { name, policy, provider } of cases) {
                 test(name, async (): Promise<void> => {
@@ -458,14 +458,14 @@ describe("credential resolver on Windows", (): void => {
                     injected.stack = `CredentialError: ${injected.message}`
                     Object.defineProperty(injected, "cause", { value: new Error(causeMarker), enumerable: true })
                     const selected = providerThrowing(injected)
-                    const precedingMiss = policy === "auto" && provider === "plaintext"
+                    const precedingMiss = policy === "auto" && provider === "text"
                     const other = providerReturning(precedingMiss ? { status: "missing" } : { status: "found", profile: profiles.ssh })
                     const onSource = mock((_source: CredentialSource): void => {})
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
                         providers: {
-                            "windows-credential-manager": provider === "plaintext" ? other : selected,
-                            plaintext: provider === "plaintext" ? selected : other,
+                            windows: provider === "text" ? other : selected,
+                            text: provider === "text" ? selected : other,
                         },
                         provider: policy, onSource, warn,
                     })
@@ -530,7 +530,7 @@ describe("credential resolver on Windows", (): void => {
             const onSource = mock((_source: CredentialSource): void => {})
             const warn = mock((_message: string): void => {})
             const resolver = createCredentialResolver({
-                providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                providers: { windows: native, text: plaintext }, onSource, warn,
             })
 
             await expectCredentialError((): Promise<unknown> => resolver.resolve("ssh", PROFILE_ID), "failed")
@@ -621,11 +621,11 @@ describe("credential resolver on Windows", (): void => {
                 const plaintext = providerReturning({ status: "found", profile: profiles[kind] })
                 const warn = mock((_message: string): void => {})
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext }, warn,
+                    providers: { windows: native, text: plaintext }, warn,
                 })
 
                 const result = await resolver.resolve(kind, PROFILE_ID)
-                expect(result).toEqual({ kind, provider: "windows-credential-manager", profile })
+                expect(result).toEqual({ kind, provider: "windows", profile })
                 expect(result.profile).not.toBe(profile)
                 expect(native.read).toHaveBeenCalledWith(kind, NORMALIZED_ID)
                 expect(plaintext.read).not.toHaveBeenCalled()
@@ -697,7 +697,7 @@ describe("credential resolver on Windows", (): void => {
                 const profile = Object.freeze({ ...profiles[kind] })
                 const native = providerReturning({ status: "found", profile })
                 const warn = mock((_message: string): void => {})
-                const resolver = createCredentialResolver({ providers: { "windows-credential-manager": native }, warn })
+                const resolver = createCredentialResolver({ providers: { windows: native }, warn })
 
                 const first = await resolver.resolve(kind, PROFILE_ID)
                 expect(first.profile).toEqual(profile)
@@ -771,7 +771,7 @@ describe("credential resolver on Windows", (): void => {
                 expect(await resolver.resolve("db", PROFILE_ID)).toEqual({ kind: "db", provider, profile })
                 expect(selected.read).toHaveBeenCalledTimes(1)
                 expect(selected.read).toHaveBeenCalledWith("db", NORMALIZED_ID)
-                expect(warn).toHaveBeenCalledTimes(provider === "plaintext" ? 1 : 0)
+                expect(warn).toHaveBeenCalledTimes(provider === "text" ? 1 : 0)
             })
         }
     })
@@ -785,7 +785,7 @@ describe("credential resolver on Windows", (): void => {
                     const onSource = mock((_source: CredentialSource): void => {})
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
-                        providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                        providers: { windows: native, text: plaintext }, onSource, warn,
                     })
                     const code = nativeStatus === "incomplete" || plaintextStatus === "incomplete"
                         ? "incomplete"
@@ -811,8 +811,8 @@ describe("credential resolver on Windows", (): void => {
                     const warn = mock((_message: string): void => {})
                     const resolver = createCredentialResolver({
                         providers: {
-                            "windows-credential-manager": provider === "plaintext" ? other : incomplete,
-                            plaintext: provider === "plaintext" ? incomplete : other,
+                            windows: provider === "text" ? other : incomplete,
+                            text: provider === "text" ? incomplete : other,
                         },
                         onSource, warn,
                     })
@@ -855,8 +855,8 @@ describe("credential resolver on Windows", (): void => {
                     expect(Object.isFrozen(sourceCalls[0])).toBe(true)
                     expect(JSON.stringify(sourceCalls)).not.toContain(NORMALIZED_ID)
                     expect(JSON.stringify(sourceCalls)).not.toContain(SECRET)
-                    expect(warn).toHaveBeenCalledTimes(provider === "plaintext" ? 1 : 0)
-                    if (provider === "plaintext") {
+                    expect(warn).toHaveBeenCalledTimes(provider === "text" ? 1 : 0)
+                    if (provider === "text") {
                         expect(warn).toHaveBeenCalledWith(PLAINTEXT_CREDENTIAL_WARNING)
                     }
                 })
@@ -883,11 +883,11 @@ describe("credential resolver on Windows", (): void => {
                     if (warnThrows) throw new Error(SECRET)
                 })
                 const resolver = createCredentialResolver({
-                    providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                    providers: { windows: native, text: plaintext }, onSource, warn,
                 })
 
                 expect(await resolver.resolve("rest", PROFILE_ID)).toEqual({
-                    kind: "rest", provider: "plaintext", profile: profiles.rest,
+                    kind: "rest", provider: "text", profile: profiles.rest,
                 })
                 expect(native.read).toHaveBeenCalledTimes(1)
                 expect(plaintext.read).toHaveBeenCalledTimes(1)
@@ -895,7 +895,7 @@ describe("credential resolver on Windows", (): void => {
                 expect(plaintext.read).toHaveBeenCalledWith("rest", NORMALIZED_ID)
                 expect(onSource).toHaveBeenCalledTimes(1)
                 expect(warn).toHaveBeenCalledTimes(1)
-                expect(sourceCalls).toEqual([{ kind: "rest", provider: "plaintext" }])
+                expect(sourceCalls).toEqual([{ kind: "rest", provider: "text" }])
                 expect(warnings).toEqual([PLAINTEXT_CREDENTIAL_WARNING])
                 expect(JSON.stringify({ sourceCalls, warnings })).not.toContain(SECRET)
                 expect(JSON.stringify({ sourceCalls, warnings })).not.toContain(NORMALIZED_ID)
@@ -908,16 +908,16 @@ describe("credential resolver on Windows", (): void => {
             const onSource = mock((_source: CredentialSource): void => { throw new Error(SECRET) })
             const warn = mock((_message: string): void => { throw new Error(SECRET) })
             const resolver = createCredentialResolver({
-                providers: { "windows-credential-manager": native, plaintext }, onSource, warn,
+                providers: { windows: native, text: plaintext }, onSource, warn,
             })
 
             expect(await resolver.resolve("ssh", PROFILE_ID)).toEqual({
-                kind: "ssh", provider: "windows-credential-manager", profile: profiles.ssh,
+                kind: "ssh", provider: "windows", profile: profiles.ssh,
             })
             expect(native.read).toHaveBeenCalledTimes(1)
             expect(plaintext.read).not.toHaveBeenCalled()
             expect(onSource).toHaveBeenCalledTimes(1)
-            expect(onSource).toHaveBeenCalledWith({ kind: "ssh", provider: "windows-credential-manager" })
+            expect(onSource).toHaveBeenCalledWith({ kind: "ssh", provider: "windows" })
             expect(warn).not.toHaveBeenCalled()
         })
     })

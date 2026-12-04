@@ -43,7 +43,7 @@ function createFakeCredentialResolver(profileOrSequence: DbCredentialProfile | E
                 throw profile
             }
 
-            const resolved: ResolvedCredentialProfile<"db"> = { kind: "db", provider: "plaintext", profile }
+            const resolved: ResolvedCredentialProfile<"db"> = { kind: "db", provider: "text", profile }
             // Narrowing kind does not narrow the generic mapped profile type.
             return resolved as ResolvedCredentialProfile<K>
         },

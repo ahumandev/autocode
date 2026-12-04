@@ -1,7 +1,12 @@
 export const MODEL_TIERS = ["cheap", "fast", "operator", "context", "balanced", "smart", "spy"] as const
 export const SYNC_METHODS = ["auto", "overlayfs", "reflink", "copy"] as const
-export const PROVIDER_POLICIES = ["auto", "windows-credential-manager", "linux-secret-service", "plaintext"] as const
+export const PROVIDER_POLICIES = ["auto", "text", "windows", "linux"] as const
 export const DIRECTORY_EFFECTS = ["ask", "allow", "deny"] as const
+export function isMappingName(value: string): boolean {
+    return !!value.trim() && value.length <= 256 && !value.includes("\0")
+        && !/,(?=\s*[}\]])/.test(JSON.stringify(value))
+        && !["__proto__", "prototype", "constructor", ...MODEL_TIERS].includes(value)
+}
 export const PROFILE_FIELDS = {
     rest: ["authorization", "username", "password"],
     ssh: ["host", "username", "port", "keyfile", "agent", "password", "keypass"],
@@ -20,7 +25,7 @@ export type UiIssueCode =
     | "conflict" | "read-only" | "writer-unavailable" | "provider-unavailable"
     | "provider-locked" | "provider-denied" | "shadowed" | "unavailable"
     | "invalid" | "unsafe-location" | "missing" | "incomplete" | "too-large"
-    | "unsupported" | "failed"
+    | "unsupported" | "failed" | "truncated"
 
 export interface UiIssue {
     readonly code: UiIssueCode
@@ -45,22 +50,35 @@ export function issueText(issue: UiIssue): string {
         case "missing": return "This item is missing."
         case "incomplete": return "This item is incomplete."
         case "too-large": return "This item is too large."
+        case "truncated": return "Credential listing is incomplete; some profiles may not be shown."
         case "unsupported": return "This operation is unsupported."
         case "failed": return "The operation failed."
         default: return "The operation failed."
     }
 }
 
-export type ValueState = "unset" | "local" | "inherited" | "overridden" | "mixed"
+export type ValueState = "unset" | "local" | "inherited" | "overridden" | "mixed" | "unavailable" | "invalid" | "unattributed"
+
+export interface SettingOriginView {
+    readonly file: string
+    readonly path: readonly (string | number)[]
+    readonly scopeId: string | null
+}
 
 export interface ValueView<T> {
     readonly raw?: T
     readonly effective?: T
+    readonly defaultValue?: T
+    readonly conditionalCachePathDefault?: string
+    readonly conditionalExpiryDefault?: { readonly copy: number; readonly otherwise: number | null }
     readonly source?: string
     readonly state: ValueState
     readonly overridden?: readonly string[]
     readonly cause?: string
-    readonly legacyStatus?: "used" | "overridden" | "ignored" | "unresolved"
+    readonly effectiveAvailable?: boolean
+    readonly sourceOrigin?: SettingOriginView
+    readonly overriddenOrigins?: readonly SettingOriginView[]
+    readonly causeOrigin?: SettingOriginView
 }
 
 export type TierField = "model" | "variant"
@@ -81,11 +99,17 @@ export interface DirectoryEntry {
     readonly state?: ValueState
 }
 
+export interface DirectoryListing {
+    readonly path: string
+    readonly parent: string
+    readonly platform: "windows" | "linux"
+    readonly directories: readonly string[]
+}
+
 export interface ScopeSettings {
     readonly tierSelector?: ValueView<string>
     readonly directTiers?: TierViews
     readonly providerTiers?: readonly ProviderTiersView[]
-    readonly legacyTiers?: TierViews
     readonly resolvedTiers?: TierViews
     readonly syncMethod?: ValueView<SyncMethod>
     readonly distroCachePath?: ValueView<string>
@@ -108,6 +132,8 @@ export interface ScopeView {
     readonly revision?: string
     readonly issue?: UiIssue
     readonly settings: ScopeSettings
+    readonly selectableProviders?: readonly string[]
+    readonly rawProviders?: readonly string[]
 }
 
 export interface SettingsSnapshot {
@@ -138,7 +164,6 @@ export type ScalarSettingChange = {
 export type TierMap =
     | { readonly kind: "direct" }
     | { readonly kind: "provider"; readonly provider: string }
-    | { readonly kind: "legacy" }
 
 export type TierSettingChange = {
     readonly kind: "tier"
@@ -160,6 +185,7 @@ export interface SettingWrite {
     readonly scopeId: string
     readonly revision?: string
     readonly change: ScalarSettingChange | TierSettingChange | DirectorySettingChange
+        | { readonly kind: "provider"; readonly op: "create" | "delete"; readonly name: string }
 }
 
 export type ProfileSummary = {
@@ -180,9 +206,11 @@ export interface ProfilesSnapshot {
     readonly writable: boolean
     readonly issues: readonly UiIssue[]
     readonly resolvedProvider?: ResolvedProvider
+    readonly createDestination?: ResolvedProvider
     readonly policy?: ProviderPolicy
     readonly providers?: readonly {
         readonly provider: ResolvedProvider
+        readonly supported?: boolean
         readonly writable: boolean
         readonly issues: readonly UiIssue[]
     }[]
@@ -202,6 +230,7 @@ export type ProfileWrite = {
         readonly mode: "create" | "update"
         readonly revision?: string
         readonly provider: ResolvedProvider
+        readonly expectedPolicy?: ProviderPolicy
         readonly confirmed: true
         readonly plaintextConsent: boolean
         readonly fields: Readonly<Partial<Record<ProfileField<K>, ProfileFieldOperation>>>
@@ -209,6 +238,7 @@ export type ProfileWrite = {
 }[ProfileKind]
 
 export interface AutoChamberTransport {
+    browseDirectories?(directory?: string): Promise<UiResult<DirectoryListing>>
     readSettings(): Promise<UiResult<SettingsSnapshot>>
     writeSetting(request: SettingWrite): Promise<UiResult<void>>
     readProfiles(): Promise<UiResult<ProfilesSnapshot>>

@@ -560,14 +560,14 @@ describe("autocode plugin config", () => {
 		);
 	});
 
-	test("uses PluginInput server URL when AUTOCODE_WEB_URL is absent", async () => {
+	test("uses configured session URL instead of runtime server URLs", async () => {
 		const root = await createTempRoot();
 		const worktree = join(root, "worktree");
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
 		await writeFile(
 			join(worktree, ".opencode", "autocode.jsonc"),
 			JSON.stringify({
-				autocode: { tiers: { balanced: { model: "openai/gpt-5.5" } } },
+				autocode: { tiers: { balanced: { model: "openai/gpt-5.5" } }, session: { create_url: "https://chamber.example/?session=" } },
 			}),
 		);
 		const client = {
@@ -609,13 +609,8 @@ describe("autocode plugin config", () => {
 					typeof result === "string" ? result : result.output,
 				).message as string;
 				const link = message.match(/\]\(([^)]+)\)/)?.[1];
-				const encodedServerUrl = Buffer.from(
-					"http://127.0.0.1:4444",
-					"utf8",
-				).toString("base64url");
-
 				expect(link).toBe(
-					`http://127.0.0.1:3300/server/${encodedServerUrl}/session/destination-session`,
+					"https://chamber.example/?session=destination-session",
 				);
 			},
 		);
@@ -695,7 +690,7 @@ describe("autocode plugin config", () => {
 			session_id: "destination-session",
 			session_title: "Source session (advise)",
 			message:
-				"Created new session for advise: Source session (advise) (destination-session). Handoff registered.",
+				"Created new session for advise: [Source session (advise)](http://127.0.0.1:3000?session=destination-session). Handoff registered.",
 		});
 		expect(client.session.summarize).not.toHaveBeenCalled();
 		await hooks.event({

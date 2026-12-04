@@ -145,41 +145,21 @@ Share the entire `dist/autochamber/` folder as the installable guest, not as a s
 
 | Command | Purpose |
 | --- | --- |
-| `bun run build` | Preserves the live entrypoint, bundles plugin, emits declarations, copies bundled local skills, writes manifest. |
+| `bun run build` | Preserves the live entrypoint, bundles plugin, emits declarations, copies bundled local skills, writes manifest, and emits AutoChamber. |
 | `bun run copy:skills` | Refreshes `dist/skills` and `.bundle-manifest.json` from local sources only. |
 | `bun run verify:package` | Validates plugin artifacts, package metadata, and skill manifest paths/SHA-256 digests. |
 | `bun run install:shim` | Installs local development shim at `~/.config/opencode/plugins/autocode.js`. |
 | `bun run watch` | Copies skills/manifest once; watches plugin bundle and declarations. Skill edits require recopy or restart. |
-| `bun run test` | Runs TypeScript checking, then isolated Bun tests under `src`. |
-| `bun run tests` | Runs isolated Bun tests under `src` without TypeScript checking. |
 | `bun run typecheck` | Runs TypeScript checking without emitting files. |
 | `bun run verify:sandbox-online` | Runs sandbox verification script. |
 
-There is no `lint` script in the current `package.json`.
+Avoid unfiltered `bun run test` and `bun run tests`; see [Testing](#testing). There is no `lint` script in the current `package.json`.
 
 ## Testing
 
-1. Check types and local runtime/bundled-skill tests together before committing:
+Use focused mock-only tests for AutoChamber changes. Select specific mock test files or cases after reviewing their cleanup behavior and confirming their temporary paths are confined. Do not run unfiltered `bun run tests` or `bun run test`: their cleanup is not safely confined. Type checking alone is available with `bun run typecheck`.
 
-   ```bash
-   bun run test
-   ```
-
-   Uses `bun run typecheck` followed by `bun test src --isolate --reporter=dots`. Expected result: no type diagnostics, passing Bun summary.
-
-2. Run tests alone when type checking already completed:
-
-   ```bash
-   bun run tests
-   ```
-
-3. Check types alone for quick diagnostics:
-
-   ```bash
-   bun run typecheck
-   ```
-
-   Success exits `0` with no diagnostics. Built skill assets require separate `bun run build` and `bun run verify:package` checks above.
+Focused mock verification does not establish live host behavior, host parity, accessibility, plugin hot reload, native identity or ACL behavior, native credential-store behavior, runtime provider behavior, reinstallation, or remote security. No live host, native identity, ACL, or credential-store tests were performed for this refresh. No test outcome is asserted here.
 
 ## Local Plugin Deployment
 

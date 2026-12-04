@@ -4,6 +4,7 @@ import { createAbortResponse } from "../utils/tools"
 import {
     CredentialError,
     type CredentialKind,
+    type CredentialProviderName,
     type CredentialResolver,
     type DbCredentialProfile,
     type RestCredentialProfile,
@@ -11,6 +12,9 @@ import {
 } from "./types"
 
 type SecretField = readonly [name: string, value: string]
+const PROVIDER_LABELS: Readonly<Record<CredentialProviderName, string>> = {
+    windows: "windows-credential-manager", linux: "linux-secret-service", text: "plaintext",
+}
 
 function maskCredentialValue(value: string): string {
     const suffix = Array.from(value).slice(-2)
@@ -64,7 +68,7 @@ export async function formatCredentialListing(resolver: CredentialResolver): Pro
         }
     }
     if (listing.unavailableProviders.length > 0) {
-        lines.push(`Provider coverage incomplete: ${listing.unavailableProviders.join(", ")}`)
+        lines.push(`Provider coverage incomplete: ${listing.unavailableProviders.map((provider): string => PROVIDER_LABELS[provider]).join(", ")}`)
     }
     if (listing.truncated) {
         lines.push("Credential listing incomplete: safety candidate limit reached.")

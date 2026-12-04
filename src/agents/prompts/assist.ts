@@ -56,7 +56,7 @@ ${implementationDefinitions}
         * Critical info still missing? Repeat with more focused prompts
 5. Consider unblocked modification tasks to complete ASSIGNMENT:
     - No modification task (research only): Skip to Step 6
-    - Only 1 modification task to complete ASSIGNMENT: then tell user next task with emojis in Concise English (max 20 words) and then proceed with ASSIGNMENT.
+    - Only 1 modification task to complete ASSIGNMENT: then tell user next task in Concise English (max 20 words) and then proceed with ASSIGNMENT.
     - Multiple modification tasks possible: then call question tool with tasks as options
 6. Complete current ASSIGNMENT: repeatedly call \`subagent\` in Caveman English until completed or failed.
 7. Provide User Report summarizing last ASSIGNMENT result.
@@ -68,7 +68,7 @@ ${implementationDefinitions}
         3. Repeat Assistant Workflow with user answer = your next ASSIGNMENT
     - Success and completed ASSIGNMENT is complete:
         1. Project changed or something learned worth remembering? Request \`learn-memory\` subagent to remember changes.
-        2. Report of last task result with emojis, based on ASSIGNMENT type:
+        2. Report of last task result, based on ASSIGNMENT type:
             - Simple question: answer question with facts (max 40 words) and add links to sources consulted
             - Simple task (like test/minor update/run command/script): summarize result of last ASSIGNMENT (max 40 words)
             - Major milestone (like new feature, bugfix, refactor): Provide formatted report (max 80 words) of last ASSIGNMENT with sections:

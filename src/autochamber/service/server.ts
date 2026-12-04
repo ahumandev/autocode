@@ -1,5 +1,8 @@
 import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { readdir } from "node:fs/promises";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, normalize } from "node:path";
 
 export const MAX_SERVICE_JSON_BYTES = 64 * 1024;
 
@@ -88,6 +91,22 @@ function respondHandler(response: ServerResponse, status: number, result: JsonOb
   }
 }
 
+async function listDirectories(directory?: string): Promise<JsonObject | AutoChamberServiceResponse> {
+  if (directory !== undefined && (directory.length > 8192 || directory.includes("\0") || !isAbsolute(directory)
+    || (process.platform === "win32" && !/^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/.test(directory)))) {
+    return new AutoChamberServiceResponse(400, { error: { code: "invalid_request" } });
+  }
+  const current = normalize(directory ?? homedir());
+  try {
+    const entries = await readdir(current, { withFileTypes: true });
+    const directories = entries.filter((entry): boolean => entry.isDirectory()).map((entry): string => entry.name).sort();
+    if (directories.length > 2000) return new AutoChamberServiceResponse(413, { error: { code: "too_large" } });
+    return { path: current, parent: dirname(current), platform: process.platform === "win32" ? "windows" : "linux", directories };
+  } catch {
+    return new AutoChamberServiceResponse(500, { error: { code: "io_error" } });
+  }
+}
+
 function acceptsJson(request: IncomingMessage): boolean {
   const types = headerValues(request, "content-type");
   const encodings = headerValues(request, "content-encoding");
@@ -156,7 +175,7 @@ async function handleRequest(
   }
   const queryIndex = url?.indexOf("?") ?? -1;
   const path = queryIndex < 0 ? url : url?.slice(0, queryIndex);
-  if (queryIndex >= 0 && (path !== "/settings" || request.method !== "GET")) {
+  if (queryIndex >= 0 && (!["/settings", "/directories"].includes(path ?? "") || request.method !== "GET")) {
     respondError(request, response, 404);
     return;
   }
@@ -230,6 +249,7 @@ export function createAutoChamberServiceServer(options: AutoChamberServiceServer
   const handlers = options.handlers;
   const routes: Record<string, Route[]> = Object.create(null);
   routes["/health"] = [{ method: "GET", status: 200, read: (): JsonObject => ({ ok: true }) }];
+  routes["/directories"] = [{ method: "GET", status: 200, read: listDirectories }];
   routes["/settings"] = [];
   routes["/profiles"] = [];
   if (handlers?.getSettings) routes["/settings"].push({ method: "GET", status: 200, read: handlers.getSettings });

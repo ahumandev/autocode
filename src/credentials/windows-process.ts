@@ -11,14 +11,21 @@ export interface WindowsCredentialIdentity {
 
 export type WindowsCredentialRequest =
     | { operation: "identity" }
-    | { operation: "enumerate"; kind: "ssh" | "db" | "rest" }
+    | { operation: "profile-identity" }
+    | { operation: "profile-enumerate"; kind: "ssh" | "db" | "rest"; authenticationId: string }
+    | { operation: "profile-read"; target: string; authenticationId: string }
+    | { operation: "profile-write"; target: string; payload: string; authenticationId: string; expectedStamp: string }
+    | { operation: "enumerate" | "enumerate-strict"; kind: "ssh" | "db" | "rest" }
     | { operation: "read" | "delete"; target: string }
     | { operation: "write"; target: string; payload: string }
     | { operation: "file-read"; path: string; maxBytes?: number }
     | { operation: "file-write"; path: string; payload: string; maxBytes?: number }
+    | { operation: "profile-file-read"; path: string; authenticationId: string }
+    | { operation: "profile-file-write"; path: string; payload: string; authenticationId: string; expectedStamp: string }
 
 export type WindowsCredentialResponse =
-    | { version: 1; status: "ok"; payload?: string; identity?: WindowsCredentialIdentity; ids?: string[] }
+    | { version: 1; status: "ok"; payload?: string; identity?: WindowsCredentialIdentity; ids?: string[];
+        profileSid?: string; authenticationId?: string; stamp?: string }
     | { version: 1; status: "missing" | "unavailable"; nativeCode?: number }
 
 export interface WindowsCredentialProcessOptions {
@@ -30,6 +37,8 @@ export interface WindowsCredentialProcessOptions {
 export class WindowsCredentialProcessError extends CredentialError {
     declare readonly nativeCode?: number
     declare readonly cleanupUnconfirmed?: true
+    declare readonly outcomeUnknown?: true
+    declare readonly artifactCleanupUnconfirmed?: true
 
     constructor(code: CredentialErrorCode, nativeCode?: number) {
         super(code)
@@ -447,36 +456,76 @@ function validateOptions(options: WindowsCredentialProcessOptions): WindowsCrede
 }
 
 function validateRequest(request: WindowsCredentialRequest): WindowsCredentialRequest {
-    const fields = readFields(request, ["operation", "kind", "target", "payload", "path", "maxBytes"], "invalid")
+    const fields = readFields(request, ["operation", "kind", "target", "payload", "path", "maxBytes", "authenticationId", "expectedStamp"], "invalid")
     const operation = fields.operation
-    if (operation === "identity") {
+    if (operation === "identity" || operation === "profile-identity") {
         readFields(fields, ["operation"], "invalid")
         return { operation }
     }
-    if (operation === "enumerate") {
-        readFields(fields, ["operation", "kind"], "invalid")
+    if (operation === "enumerate" || operation === "enumerate-strict" || operation === "profile-enumerate") {
+        readFields(fields, operation === "profile-enumerate" ? ["operation", "kind", "authenticationId"] : ["operation", "kind"], "invalid")
         const kind = fields.kind
         if (kind !== "ssh" && kind !== "db" && kind !== "rest") {
             throw new WindowsCredentialProcessError("invalid")
         }
+        if (operation === "profile-enumerate") {
+            const authenticationId = requireString(fields.authenticationId, "invalid")
+            if (/^[0-9A-F]{16}$/.exec(authenticationId)?.[0] !== authenticationId) throw new WindowsCredentialProcessError("invalid")
+            return { operation, kind, authenticationId }
+        }
         return { operation, kind }
     }
-    if (operation === "read" || operation === "write" || operation === "delete") {
-        readFields(fields, operation === "write" ? ["operation", "target", "payload"] : ["operation", "target"], "invalid")
+    if (operation === "read" || operation === "write" || operation === "delete" || operation === "profile-read" || operation === "profile-write") {
+        readFields(fields, operation === "write" ? ["operation", "target", "payload"]
+            : operation === "profile-write" ? ["operation", "target", "payload", "authenticationId", "expectedStamp"]
+            : operation === "profile-read" ? ["operation", "target", "authenticationId"] : ["operation", "target"], "invalid")
         const target = requireString(fields.target, "invalid")
         if (target.length > 32767 || /^AutoCode\/v1\/(?:ssh|db|rest)\/[A-Z0-9_]+$/.exec(target)?.[0] !== target) {
             throw new WindowsCredentialProcessError("invalid")
+        }
+        if (operation === "profile-read" || operation === "profile-write") {
+            const authenticationId = requireString(fields.authenticationId, "invalid")
+            if (/^[0-9A-F]{16}$/.exec(authenticationId)?.[0] !== authenticationId) throw new WindowsCredentialProcessError("invalid")
+            if (operation === "profile-read") return { operation, target, authenticationId }
+            const expectedStamp = requireString(fields.expectedStamp, "invalid")
+            if (expectedStamp !== "missing" && /^[0-9A-F]{64}$/.exec(expectedStamp)?.[0] !== expectedStamp) {
+                throw new WindowsCredentialProcessError("invalid")
+            }
+            const payload = requireString(fields.payload, "invalid")
+            if (Buffer.byteLength(payload, "utf8") > WINDOWS_CREDENTIAL_MAX_BYTES) throw new WindowsCredentialProcessError("too_large")
+            return { operation, target, payload, authenticationId, expectedStamp }
         }
         if (operation !== "write") return { operation, target }
         const payload = requireString(fields.payload, "invalid")
         if (Buffer.byteLength(payload, "utf8") > WINDOWS_CREDENTIAL_MAX_BYTES) throw new WindowsCredentialProcessError("too_large")
         return { operation, target, payload }
     }
-    if (operation !== "file-read" && operation !== "file-write") throw new WindowsCredentialProcessError("invalid")
-    readFields(fields, operation === "file-write" ? ["operation", "path", "maxBytes", "payload"] : ["operation", "path", "maxBytes"], "invalid")
+    if (operation !== "file-read" && operation !== "file-write" && operation !== "profile-file-read" && operation !== "profile-file-write") throw new WindowsCredentialProcessError("invalid")
+    readFields(fields, operation === "profile-file-write" ? ["operation", "path", "payload", "authenticationId", "expectedStamp"]
+        : operation === "profile-file-read" ? ["operation", "path", "authenticationId"]
+        : operation === "file-write" ? ["operation", "path", "maxBytes", "payload"] : ["operation", "path", "maxBytes"], "invalid")
     const path = requireString(fields.path, "invalid")
     if (path.length < 4 || path.length > MAX_PATH_LENGTH || !/^[A-Za-z]:\\/.test(path) || path.includes("\0")) {
         throw new WindowsCredentialProcessError("invalid")
+    }
+    if (operation === "profile-file-read" || operation === "profile-file-write") {
+        const authenticationId = requireString(fields.authenticationId, "invalid")
+        if (/^[0-9A-F]{16}$/.exec(authenticationId)?.[0] !== authenticationId) throw new WindowsCredentialProcessError("invalid")
+        if (operation === "profile-file-read") return { operation, path, authenticationId }
+        const expectedStamp = requireString(fields.expectedStamp, "invalid")
+        const payload = requireString(fields.payload, "invalid")
+        if ((expectedStamp !== "missing" && /^[0-9A-F]{64}$/.exec(expectedStamp)?.[0] !== expectedStamp)
+            || payload.length > Math.ceil(MAX_FILE_BYTES / 3) * 4
+            || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(payload)) {
+            throw new WindowsCredentialProcessError("invalid")
+        }
+        const bytes = Buffer.from(payload, "base64")
+        try {
+            if (bytes.byteLength > MAX_FILE_BYTES || bytes.toString("base64") !== payload) throw new WindowsCredentialProcessError("invalid")
+        } finally {
+            bytes.fill(0)
+        }
+        return { operation, path, payload, authenticationId, expectedStamp }
     }
     const maxBytes = fields.maxBytes === undefined ? MAX_FILE_BYTES : fields.maxBytes
     if (typeof maxBytes !== "number" || !Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_FILE_BYTES) {
@@ -528,12 +577,19 @@ function parseResponse(frame: string, request: WindowsCredentialRequest, expecte
     }
     if (!frame.startsWith("{") || !frame.endsWith("}")) throw new WindowsCredentialProcessError("failed")
     const value: unknown = JSON.parse(frame)
-    const fields = readFields(value, ["version", "status", "payload", "identity", "ids", "code", "nativeCode"], "failed")
+    const fields = readFields(value, ["version", "status", "payload", "identity", "ids", "code", "nativeCode",
+        "profileSid", "authenticationId", "stamp"], "failed")
     if (fields.version !== 1) throw new WindowsCredentialProcessError("failed")
     if (fields.status === "missing" || fields.status === "unavailable") {
         readFields(fields, ["version", "status", "nativeCode"], "failed")
         const response: WindowsCredentialResponse = { version: 1, status: fields.status }
         const nativeCode = nativeCodeFrom(fields)
+        if (request.operation === "profile-read" && fields.status === "missing" && nativeCode !== 1168) {
+            throw new WindowsCredentialProcessError("failed")
+        }
+        if (request.operation === "profile-file-read" && fields.status === "missing" && nativeCode !== 2) {
+            throw new WindowsCredentialProcessError("failed")
+        }
         if (nativeCode !== undefined) response.nativeCode = nativeCode
         return response
     }
@@ -544,6 +600,15 @@ function parseResponse(frame: string, request: WindowsCredentialRequest, expecte
         throw new WindowsCredentialProcessError(code, nativeCodeFrom(fields))
     }
     if (fields.status !== "ok") throw new WindowsCredentialProcessError("failed")
+    if (request.operation === "profile-identity") {
+        readFields(fields, ["version", "status", "profileSid", "authenticationId"], "failed")
+        if (!isSid(fields.profileSid) || (expectedSid !== undefined && fields.profileSid !== expectedSid)
+            || typeof fields.authenticationId !== "string"
+            || /^[0-9A-F]{16}$/.exec(fields.authenticationId)?.[0] !== fields.authenticationId) {
+            throw new WindowsCredentialProcessError("failed")
+        }
+        return { version: 1, status: "ok", profileSid: fields.profileSid, authenticationId: fields.authenticationId }
+    }
     if (request.operation === "identity") {
         readFields(fields, ["version", "status", "identity"], "failed")
         const identity = readFields(fields.identity, ["sid", "account"], "failed")
@@ -552,7 +617,7 @@ function parseResponse(frame: string, request: WindowsCredentialRequest, expecte
         }
         return { version: 1, status: "ok", identity: { sid: identity.sid, account: requireString(identity.account, "failed") } }
     }
-    if (request.operation === "enumerate") {
+    if (request.operation === "enumerate" || request.operation === "enumerate-strict" || request.operation === "profile-enumerate") {
         readFields(fields, ["version", "status", "ids"], "failed")
         if (!Array.isArray(fields.ids) || fields.ids.length > 4096
             || fields.ids.some((id: unknown): boolean => typeof id !== "string" || !/^[A-Z0-9_]+$/.test(id))) {
@@ -560,11 +625,35 @@ function parseResponse(frame: string, request: WindowsCredentialRequest, expecte
         }
         return { version: 1, status: "ok", ids: fields.ids as string[] }
     }
-    if (request.operation === "read" || request.operation === "file-read") {
-        readFields(fields, ["version", "status", "payload"], "failed")
+    if (request.operation === "read" || request.operation === "file-read" || request.operation === "profile-read" || request.operation === "profile-file-read") {
+        readFields(fields, request.operation === "profile-read" || request.operation === "profile-file-read" ? ["version", "status", "payload", "stamp"] : ["version", "status", "payload"], "failed")
         const payload = requireString(fields.payload, "failed")
+        if (request.operation === "profile-file-read") {
+            if (payload.length > Math.ceil(MAX_FILE_BYTES / 3) * 4
+                || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(payload)
+                || typeof fields.stamp !== "string" || /^[0-9A-F]{64}$/.exec(fields.stamp)?.[0] !== fields.stamp) {
+                throw new WindowsCredentialProcessError("failed")
+            }
+            const bytes = Buffer.from(payload, "base64")
+            try {
+                if (bytes.length > MAX_FILE_BYTES || bytes.toString("base64") !== payload) throw new WindowsCredentialProcessError("failed")
+            } finally {
+                bytes.fill(0)
+            }
+            const response: WindowsCredentialResponse = { version: 1, status: "ok", payload }
+            Object.defineProperty(response, "stamp", { value: fields.stamp, enumerable: false })
+            return response
+        }
         const maxBytes = request.operation === "file-read" ? request.maxBytes ?? MAX_FILE_BYTES : WINDOWS_CREDENTIAL_MAX_BYTES
         if (Buffer.byteLength(payload, "utf8") > maxBytes) throw new WindowsCredentialProcessError("failed")
+        if (request.operation === "profile-read") {
+            if (typeof fields.stamp !== "string" || /^[0-9A-F]{64}$/.exec(fields.stamp)?.[0] !== fields.stamp) {
+                throw new WindowsCredentialProcessError("failed")
+            }
+            const response: WindowsCredentialResponse = { version: 1, status: "ok", payload }
+            Object.defineProperty(response, "stamp", { value: fields.stamp, enumerable: false })
+            return response
+        }
         return { version: 1, status: "ok", payload }
     }
     readFields(fields, ["version", "status"], "failed")
@@ -717,13 +806,24 @@ export function createWindowsCredentialOperation(dependencies: CredentialChildDe
     return async (request: WindowsCredentialRequest, options: WindowsCredentialProcessOptions = {}): Promise<WindowsCredentialResponse> => {
         if (process.platform !== "win32") throw new WindowsCredentialProcessError("unsupported")
         let frame: Buffer | undefined
+        let validatedRequest: WindowsCredentialRequest | undefined
         try {
             const validatedOptions = validateOptions(options)
-            const validatedRequest = validateRequest(request)
+            validatedRequest = validateRequest(request)
+            if ((validatedRequest.operation === "profile-read" || validatedRequest.operation === "profile-enumerate" || validatedRequest.operation === "profile-file-read"
+                || validatedRequest.operation === "profile-write" || validatedRequest.operation === "profile-file-write")
+                && validatedOptions.expectedSid === undefined) throw new WindowsCredentialProcessError("invalid")
             frame = createFrame(validatedRequest, validatedOptions.expectedSid)
             // The helper's whole-stream trailing-byte check still requires EOF; transport deadlines bound missing EOF.
             return await executeRequest(frame, validatedRequest, validatedOptions, dependencies)
         } catch (error: unknown) {
+            if (validatedRequest?.operation === "profile-file-write" && error instanceof WindowsCredentialProcessError
+                && (error.code === "failed" || error.code === "too_large")
+                && readWindowsCredentialFailureDiagnostics(error) !== undefined) {
+                // A terminated helper may have committed or left its staged file; never retry automatically.
+                Object.defineProperty(error, "outcomeUnknown", { value: true, enumerable: false })
+                Object.defineProperty(error, "artifactCleanupUnconfirmed", { value: true, enumerable: false })
+            }
             throw error instanceof WindowsCredentialProcessError ? error : new WindowsCredentialProcessError("failed")
         } finally {
             frame?.fill(0)

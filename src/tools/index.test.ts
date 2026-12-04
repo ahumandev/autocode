@@ -883,6 +883,8 @@ describe("tool registrations", () => {
             expect(plugin.tool?.autocode_execute_job).toBeUndefined()
             const sessionCreateToolText = toolSurfaceText(plugin.tool?.autocode_session_create)
             expect(sessionCreateToolText).toContain("Only call when requested by user.")
+            expect(sessionCreateToolText).toContain("include the exact Markdown link from the tool response's `message`")
+            expect(sessionCreateToolText).toContain("never reconstruct the URL from the session ID or append a path")
             expect(plugin.tool?.autocode_concept_create).toBeDefined()
             expect(plugin.tool?.autocode_plan_start).toBeUndefined()
             expect(plugin.tool?.autocode_db_table).toBeDefined()
@@ -1432,7 +1434,7 @@ describe("loadAutocodeConfig", () => {
         expect(result.tiers.balanced).toEqual({ model: "anthropic/claude-sonnet-4-5" })
     })
 
-    test("legacy shape: reads model and variant from model/variant maps", async () => {
+    test("legacy shape: ignores model and variant maps", async () => {
         const fs = makeFs({
             [worktreeConfig]: JSON.stringify({
                 autocode: {
@@ -1447,12 +1449,12 @@ describe("loadAutocodeConfig", () => {
             }),
         })
         const result = await loadAutocodeConfig(worktree, worktree, fs)
-        expect(result.tiers.smart).toEqual({ model: "openai/gpt-4o", variant: "extended" })
-        expect(result.tiers.fast).toEqual({ model: "openai/gpt-4o-mini", variant: undefined })
+        expect(result.tiers.smart).toBeUndefined()
+        expect(result.tiers.fast).toBeUndefined()
         expect(result.tiers.balanced).toBeUndefined()
     })
 
-    test("legacy model.cheap / variant.cheap is parsed", async () => {
+    test("legacy model.cheap / variant.cheap is ignored", async () => {
         const fs = makeFs({
             [worktreeConfig]: JSON.stringify({
                 autocode: {
@@ -1471,9 +1473,9 @@ describe("loadAutocodeConfig", () => {
 
         const result = await loadAutocodeConfig(worktree, worktree, fs)
 
-        expect(result.tiers.cheap).toEqual({ model: "openai/gpt-5-nano", variant: "economy" })
-        expect(result.tiers.smart).toEqual({ model: "openai/gpt-4o", variant: "extended" })
-        expect(result.tiers.fast).toEqual({ model: "openai/gpt-4o-mini", variant: undefined })
+        expect(result.tiers.cheap).toBeUndefined()
+        expect(result.tiers.smart).toBeUndefined()
+        expect(result.tiers.fast).toBeUndefined()
     })
 
     test("directory overrides worktree for same tier", async () => {

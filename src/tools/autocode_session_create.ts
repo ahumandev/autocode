@@ -1,5 +1,6 @@
 import { tool } from "@opencode-ai/plugin";
 import type { OpencodeClient } from "@opencode-ai/sdk";
+import { loadAutocodeConfig } from "@/config";
 import type {
 	PendingAgentHandoffLifecycleFailure,
 	PendingAgentRestartCoordinator,
@@ -16,14 +17,6 @@ import {
 	createRetryResponse,
 	flattenError,
 } from "@/utils/tools";
-
-type ClientBaseUrlCapability = {
-	_client?: {
-		getConfig?: () => {
-			baseUrl?: unknown;
-		};
-	};
-};
 
 function hasNonblankPrompt(
 	prompt: string | null | undefined,
@@ -67,86 +60,13 @@ async function resolveSourceTitle(
 	}
 }
 
-function parseServerUrl(value: unknown): URL | undefined {
-	if (value instanceof URL) {
-		return value;
-	}
-
-	if (typeof value !== "string" || value.trim().length === 0) {
-		return undefined;
-	}
-
-	try {
-		return new URL(value);
-	} catch {
-		return undefined;
-	}
-}
-
-function resolveRuntimeUrl(
-	getUrl?: () => string | URL | undefined,
-): URL | undefined {
-	try {
-		return parseServerUrl(getUrl?.());
-	} catch {
-		return undefined;
-	}
-}
-
-function resolveServerUrl(
-	client: OpencodeClient,
-	runtimeServerUrl?: string | URL,
-	getServerUrl?: () => string | URL | undefined,
-): URL | undefined {
-	const runtimeUrl =
-		resolveRuntimeUrl(getServerUrl) ?? parseServerUrl(runtimeServerUrl);
-	if (runtimeUrl !== undefined) {
-		return runtimeUrl;
-	}
-
-	const overrideUrl = parseServerUrl(process.env.AUTOCODE_WEB_URL);
-	if (overrideUrl !== undefined) {
-		return overrideUrl;
-	}
-
-	try {
-		const clientBaseUrl = (
-			client as OpencodeClient & ClientBaseUrlCapability
-		)._client?.getConfig?.().baseUrl;
-		return parseServerUrl(clientBaseUrl);
-	} catch {
-		return undefined;
-	}
-}
-
-function resolveWebUrl(
-	getBrowserOrigin?: () => string | URL | undefined,
-): URL | undefined {
-	const browserUrl =
-		parseServerUrl(process.env.AUTOCODE_WEB_URL) ??
-		resolveRuntimeUrl(getBrowserOrigin);
-	return browserUrl?.origin === "null" ? undefined : browserUrl;
-}
-
 function createSessionMessage(
 	title: string,
 	sessionID: string,
 	agent: string,
-	serverUrl: URL | undefined,
-	webUrl: URL | undefined,
+	createUrl: string,
 ): string {
-	if (serverUrl === undefined) {
-		return `Created new session for ${agent}: ${title} (${sessionID}). Handoff registered.`;
-	}
-
-	const encodedServerUrl = Buffer.from(
-		serverUrl.toString().replace(/\/+$/, ""),
-		"utf8",
-	).toString("base64url");
-	const sessionUrl = `${webUrl?.origin ?? serverUrl.origin}/server/${encodedServerUrl}/session/${encodeURIComponent(
-		sessionID,
-	)}`;
-	return `Created new session for ${agent}: [${title}](${sessionUrl}) (${sessionID}). Handoff registered.`;
+	return `Created new session for ${agent}: [${title}](${createUrl}${encodeURIComponent(sessionID)}). Handoff registered.`;
 }
 
 function getResponseError(
@@ -217,12 +137,9 @@ function appendRollbackFailures(
 export function createAutocodeSessionCreateTool(
 	client?: OpencodeClient,
 	coordinator?: PendingAgentRestartCoordinator,
-	serverUrl?: string | URL,
-	getServerUrl?: () => string | URL | undefined,
-	getWebUrl?: () => string | URL | undefined,
 ): ReturnType<typeof tool> {
 	return tool({
-		description: "Only call when requested by user.",
+		description: "Only call when requested by user. On success, include the exact Markdown link from the tool response's `message` in your response; never reconstruct the URL from the session ID or append a path.",
 		args: {
 			prompt: tool.schema
 				.string()
@@ -302,6 +219,7 @@ export function createAutocodeSessionCreateTool(
 						sessionSettings.error,
 					);
 				}
+				const { session } = await loadAutocodeConfig(context.worktree, context.directory);
 
 				const createdSession = await createAutocodeSession(
 					client,
@@ -378,8 +296,7 @@ export function createAutocodeSessionCreateTool(
 						destinationTitle,
 						createdSession.sessionID,
 						validation.agent,
-						resolveServerUrl(client, serverUrl, getServerUrl),
-						resolveWebUrl(getWebUrl),
+						session.create_url,
 					),
 				});
 			} catch (error) {

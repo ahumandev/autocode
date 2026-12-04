@@ -10,15 +10,20 @@ describe("autocode_md_read", () => {
     let dir: string
     let externalDir: string
     let oldCwd: string
+    let oldConfigDir: string | undefined
     const tool = createAutocodeMdReadTool()
     beforeEach(() => {
         oldCwd = process.cwd()
+        oldConfigDir = process.env.OPENCODE_CONFIG_DIR
         dir = mkdtempSync(join(tmpdir(), "md-read-"))
         externalDir = mkdtempSync(join(tmpdir(), "md-read-external-"))
+        process.env.OPENCODE_CONFIG_DIR = join(dir, "config")
         process.chdir(dir)
     })
     afterEach(() => {
         process.chdir(oldCwd)
+        if (oldConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+        else process.env.OPENCODE_CONFIG_DIR = oldConfigDir
         rmSync(dir, { recursive: true, force: true })
         rmSync(externalDir, { recursive: true, force: true })
         resetRetryCounts()

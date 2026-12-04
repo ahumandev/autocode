@@ -15,6 +15,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -37,10 +38,13 @@ public static class AutoCodeWindowsCredentials
     private const uint ReadControl = 0x00020000;
     private const uint ReadAttributes = 0x00000080;
     private const uint GenericRead = 0x80000000;
+    private const uint DeleteAccess = 0x00010000;
     private const uint ShareRead = 0x00000001;
+    private const uint CreateNew = 1;
     private const uint OpenExisting = 3;
     private const uint OpenReparsePoint = 0x00200000;
     private const uint BackupSemantics = 0x02000000;
+    private const uint DeleteOnClose = 0x04000000;
     private const uint AttributeDirectory = 0x00000010;
     private const uint AttributeDevice = 0x00000040;
     private const uint AttributeReparsePoint = 0x00000400;
@@ -52,7 +56,10 @@ public static class AutoCodeWindowsCredentials
     private const uint WriteThrough = 0x00000008;
     private const int ErrorFileNotFound = 2;
     private const int ErrorPathNotFound = 3;
+    private const int ErrorFileExists = 80;
     private const int ErrorAlreadyExists = 183;
+    private const int ErrorNoToken = 1008;
+    private const int ErrorNotFound = 1168;
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
     private static bool traceEnabled;
     private static long traceStartTicks;
@@ -78,6 +85,34 @@ public static class AutoCodeWindowsCredentials
         public IntPtr Attributes;
         public IntPtr TargetAlias;
         public IntPtr UserName;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid
+    {
+        public uint Low;
+        public int High;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TokenStatistics
+    {
+        public Luid TokenId;
+        public Luid AuthenticationId;
+        public long ExpirationTime;
+        public int TokenType;
+        public int ImpersonationLevel;
+        public uint DynamicCharged;
+        public uint DynamicAvailable;
+        public uint GroupCount;
+        public uint PrivilegeCount;
+        public Luid ModifiedId;
+    }
+
+    private sealed class ProfilePin
+    {
+        public string Sid;
+        public string AuthenticationId;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -130,6 +165,29 @@ public static class AutoCodeWindowsCredentials
 
     [DllImport("advapi32.dll", ExactSpelling = true)]
     private static extern void CredFree(IntPtr credential);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentThread();
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenThreadToken(IntPtr thread, uint access, bool openAsSelf, out IntPtr token);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+    [DllImport("advapi32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetTokenInformation(IntPtr token, int informationClass, out TokenStatistics information,
+        int informationLength, out int returnLength);
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern SafeFileHandle CreateFile(string path, uint access, uint share, IntPtr security,
@@ -267,6 +325,7 @@ public static class AutoCodeWindowsCredentials
         }
         Dictionary<string, object> response;
         bool fileOperation = false;
+        bool profileOperation = false;
         try
         {
             string input = ReadFrame();
@@ -274,7 +333,8 @@ public static class AutoCodeWindowsCredentials
             Dictionary<string, object> request = new RequestParser(input).Parse();
             string operation = ValidateRequest(request);
             Trace("parse-after");
-            fileOperation = operation == "file-read" || operation == "file-write";
+            fileOperation = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
+            profileOperation = operation == "profile-identity" || operation == "profile-enumerate" || operation == "profile-read" || operation == "profile-write" || operation == "profile-file-read" || operation == "profile-file-write";
             // GetCurrent uses the effective thread/process token, never the interactive desktop account.
             Trace("tokenSID-before");
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
@@ -303,7 +363,7 @@ public static class AutoCodeWindowsCredentials
         }
         catch (Exception exception)
         {
-            response = FailureResponse(NativeFailure(exception.HResult & 0xffff, fileOperation));
+            response = FailureResponse(profileOperation ? new Failure("failed") : NativeFailure(exception.HResult & 0xffff, fileOperation));
         }
 
         Trace("response-before");
@@ -411,18 +471,22 @@ public static class AutoCodeWindowsCredentials
         if (!request.TryGetValue("version", out version) || !(version is int) || (int)version != 1)
             throw new Failure("invalid");
         string operation = RequiredString(request, "operation");
-        bool native = operation == "read" || operation == "write" || operation == "delete";
-        bool enumerate = operation == "enumerate";
-        bool file = operation == "file-read" || operation == "file-write";
-        if (!native && !enumerate && !file && operation != "identity")
+        bool native = operation == "read" || operation == "write" || operation == "delete" || operation == "profile-read" || operation == "profile-write";
+        bool enumerate = operation == "enumerate" || operation == "enumerate-strict" || operation == "profile-enumerate";
+        bool profile = operation == "profile-read" || operation == "profile-enumerate" || operation == "profile-write" || operation == "profile-file-read" || operation == "profile-file-write";
+        bool file = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
+        if (!native && !enumerate && !file && operation != "identity" && operation != "profile-identity")
             throw new Failure("invalid");
         foreach (KeyValuePair<string, object> field in request)
         {
             bool allowed = field.Key == "version" || field.Key == "operation" || field.Key == "expectedSid" ||
                 (native && field.Key == "target") ||
                 (enumerate && field.Key == "kind") ||
-                (file && (field.Key == "path" || field.Key == "maxBytes")) ||
-                ((operation == "write" || operation == "file-write") && field.Key == "payload");
+                (profile && field.Key == "authenticationId") ||
+                ((operation == "profile-write" || operation == "profile-file-write") && field.Key == "expectedStamp") ||
+                (file && field.Key == "path") ||
+                ((operation == "file-read" || operation == "file-write") && field.Key == "maxBytes") ||
+                ((operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write") && field.Key == "payload");
             if (!allowed)
                 throw new Failure("invalid");
             if (field.Key == "maxBytes")
@@ -449,8 +513,17 @@ public static class AutoCodeWindowsCredentials
         }
         if (file)
             RequiredString(request, "path");
-        if (operation == "write" || operation == "file-write")
+        if (operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write")
             RequiredString(request, "payload");
+        if (profile && (!request.ContainsKey("expectedSid") ||
+            !Regex.IsMatch(RequiredString(request, "authenticationId"), @"\A[0-9A-F]{16}\z", RegexOptions.CultureInvariant)))
+            throw new Failure("invalid");
+        if (operation == "profile-write" || operation == "profile-file-write")
+        {
+            string stamp = RequiredString(request, "expectedStamp");
+            if (stamp != "missing" && !Regex.IsMatch(stamp, @"\A[0-9A-F]{64}\z", RegexOptions.CultureInvariant))
+                throw new Failure("invalid");
+        }
         return operation;
     }
 
@@ -483,6 +556,75 @@ public static class AutoCodeWindowsCredentials
     private static Dictionary<string, object> Dispatch(Dictionary<string, object> request, string operation,
         WindowsIdentity identity, SecurityIdentifier sid)
     {
+        if (operation == "profile-identity")
+        {
+            ProfilePin pin = CurrentProfilePin();
+            if (!string.Equals(pin.Sid, sid.Value, StringComparison.Ordinal))
+                throw new Failure("denied");
+            Dictionary<string, object> result = Ok();
+            result.Add("profileSid", pin.Sid);
+            result.Add("authenticationId", pin.AuthenticationId);
+            return result;
+        }
+        if (operation == "profile-enumerate")
+        {
+            AssertProfilePin(request);
+            string[] ids;
+            try
+            {
+                ids = EnumerateCredentialIds((string)request["kind"], true);
+            }
+            catch
+            {
+                AssertProfilePin(request);
+                throw;
+            }
+            AssertProfilePin(request);
+            return WithIds(ids);
+        }
+        if (operation == "profile-read")
+        {
+            AssertProfilePin(request);
+            byte[] hash;
+            string payload;
+            try
+            {
+                payload = ReadStampedCredential((string)request["target"], out hash);
+            }
+            catch (Failure)
+            {
+                AssertProfilePin(request);
+                throw;
+            }
+            catch
+            {
+                AssertProfilePin(request);
+                throw new Failure("failed");
+            }
+            try
+            {
+                AssertProfilePin(request);
+                Dictionary<string, object> result = WithPayload(payload);
+                result.Add("stamp", BitConverter.ToString(hash).Replace("-", ""));
+                return result;
+            }
+            finally
+            {
+                Array.Clear(hash, 0, hash.Length);
+            }
+        }
+        if (operation == "profile-write")
+        {
+            WriteGuardedCredential(request);
+            return Ok();
+        }
+        if (operation == "profile-file-write")
+        {
+            WriteGuardedProfileFile(request, sid);
+            return Ok();
+        }
+        if (operation == "profile-file-read")
+            return ReadStampedProfileFile(request, sid);
         if (operation == "identity")
         {
             Dictionary<string, object> result = Ok();
@@ -507,8 +649,8 @@ public static class AutoCodeWindowsCredentials
                 throw NativeFailure(Marshal.GetLastWin32Error(), false);
             return Ok();
         }
-        if (operation == "enumerate")
-            return WithIds(EnumerateCredentialIds((string)request["kind"]));
+        if (operation == "enumerate" || operation == "enumerate-strict")
+            return WithIds(EnumerateCredentialIds((string)request["kind"], operation == "enumerate-strict"));
         // Omitting maxBytes selects the hard file cap; supplying it can only lower that cap.
         int maxBytes = request.ContainsKey("maxBytes") ? (int)request["maxBytes"] : FileLimit;
         PathPlan path = ValidatePath((string)request["path"]);
@@ -516,6 +658,124 @@ public static class AutoCodeWindowsCredentials
             return WithPayload(ReadProtectedFile(path, maxBytes, sid));
         WriteProtectedFile(path, (string)request["payload"], maxBytes, sid);
         return Ok();
+    }
+
+    private enum CredentialExpectation { Missing = 1, Present = 2 }
+    private enum CredentialObservation { NotFound = 1, Found = 2, Error = 3 }
+
+    private static bool MayUseProcessToken(int threadError)
+    {
+        return threadError == ErrorNoToken;
+    }
+
+    private static bool IsAbsentCredentialRead(string status, int? nativeCode)
+    {
+        return status == "missing" && nativeCode == ErrorNotFound;
+    }
+
+    private static bool ProfilePinsMatch(string expectedSid, string expectedAuthenticationId,
+        string actualSid, string actualAuthenticationId)
+    {
+        return expectedSid != null && expectedAuthenticationId != null &&
+            Regex.IsMatch(expectedAuthenticationId, @"\A[0-9A-F]{16}\z", RegexOptions.CultureInvariant) &&
+            string.Equals(expectedSid, actualSid, StringComparison.Ordinal) &&
+            string.Equals(expectedAuthenticationId, actualAuthenticationId, StringComparison.Ordinal);
+    }
+
+    private static byte[] CredentialStamp(byte[] blob)
+    {
+        if (blob == null)
+            throw new Failure("invalid");
+        using (SHA256 sha256 = SHA256.Create())
+            return sha256.ComputeHash(blob);
+    }
+
+    private static ProfilePin CurrentProfilePin()
+    {
+        const uint TokenQuery = 0x0008;
+        const int TokenStatisticsClass = 10;
+        IntPtr token = IntPtr.Zero;
+        try
+        {
+            if (!OpenThreadToken(GetCurrentThread(), TokenQuery, true, out token))
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (!MayUseProcessToken(error))
+                    throw new Failure("denied");
+                if (!OpenProcessToken(GetCurrentProcess(), TokenQuery, out token))
+                    throw new Failure("denied");
+            }
+            TokenStatistics statistics;
+            int returned;
+            int size = Marshal.SizeOf(typeof(TokenStatistics));
+            if (!GetTokenInformation(token, TokenStatisticsClass, out statistics, size, out returned))
+                throw new Failure("denied");
+            if (returned != size)
+                throw new Failure("invalid");
+            using (WindowsIdentity identity = new WindowsIdentity(token))
+            {
+                if (identity.User == null)
+                    throw new Failure("unavailable", null, null);
+                return new ProfilePin {
+                    Sid = identity.User.Value,
+                    AuthenticationId = unchecked((uint)statistics.AuthenticationId.High).ToString("X8", CultureInfo.InvariantCulture) +
+                        statistics.AuthenticationId.Low.ToString("X8", CultureInfo.InvariantCulture)
+                };
+            }
+        }
+        finally
+        {
+            if (token != IntPtr.Zero)
+                CloseHandle(token);
+        }
+    }
+
+    private static void AssertProfilePin(Dictionary<string, object> request)
+    {
+        ProfilePin actual;
+        try
+        {
+            actual = CurrentProfilePin();
+        }
+        catch
+        {
+            throw new Failure("denied");
+        }
+        if (!ProfilePinsMatch(RequiredString(request, "expectedSid"), RequiredString(request, "authenticationId"),
+            actual.Sid, actual.AuthenticationId))
+            throw new Failure("denied");
+    }
+
+    // This preflight decision does not make a subsequent native write atomic.
+    private static bool CanWriteCredential(CredentialExpectation expected, byte[] expectedHash,
+        CredentialObservation actual, byte[] actualBlob, bool identityMatches)
+    {
+        if (!identityMatches)
+            return false;
+        if (expected == CredentialExpectation.Missing)
+            return expectedHash == null && actual == CredentialObservation.NotFound && actualBlob == null;
+        if (expected != CredentialExpectation.Present || expectedHash == null || expectedHash.Length != 32 ||
+            actual != CredentialObservation.Found || actualBlob == null)
+            return false;
+
+        byte[] actualHash = null;
+        try
+        {
+            actualHash = CredentialStamp(actualBlob);
+            int difference = 0;
+            for (int i = 0; i < 32; i++)
+                difference |= expectedHash[i] ^ actualHash[i];
+            return difference == 0;
+        }
+        catch (CryptographicException)
+        {
+            return false;
+        }
+        finally
+        {
+            if (actualHash != null)
+                Array.Clear(actualHash, 0, actualHash.Length);
+        }
     }
 
     private static string ReadCredential(string target)
@@ -548,55 +808,225 @@ public static class AutoCodeWindowsCredentials
         }
     }
 
-    private static string[] EnumerateCredentialIds(string kind)
+    private static string ReadStampedCredential(string target, out byte[] hash)
     {
-        const int MaximumCredentials = 4096;
+        byte[] bytes = null;
+        hash = null;
+        try
+        {
+            bytes = ReadProfileBlob(target);
+            string payload = Utf8.GetString(bytes);
+            ValidateProfilePayload(target, payload);
+            hash = CredentialStamp(bytes);
+            return payload;
+        }
+        finally
+        {
+            if (bytes != null)
+                Array.Clear(bytes, 0, bytes.Length);
+        }
+    }
+
+    private static byte[] ReadProfileBlob(string target)
+    {
+        IntPtr pointer = IntPtr.Zero;
+        try
+        {
+            if (!CredRead(target, GenericCredential, 0, out pointer))
+                throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            if (pointer == IntPtr.Zero)
+                throw new Failure("invalid");
+            NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(pointer, typeof(NativeCredential));
+            if (credential.CredentialBlobSize > CredentialLimit)
+                throw new Failure("too_large");
+            if (credential.Type != GenericCredential || credential.TargetName == IntPtr.Zero ||
+                !string.Equals(Marshal.PtrToStringUni(credential.TargetName), target, StringComparison.Ordinal) ||
+                (credential.CredentialBlobSize != 0 && credential.CredentialBlob == IntPtr.Zero))
+                throw new Failure("invalid");
+            byte[] bytes = new byte[(int)credential.CredentialBlobSize];
+            try
+            {
+                if (bytes.Length != 0)
+                    Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            catch
+            {
+                Array.Clear(bytes, 0, bytes.Length);
+                throw;
+            }
+        }
+        finally
+        {
+            if (pointer != IntPtr.Zero)
+                CredFree(pointer);
+        }
+    }
+
+    private static void ValidateProfilePayload(string target, string payload)
+    {
+        if (Utf8.GetByteCount(payload) > CredentialLimit)
+            throw new Failure("too_large");
+        new RequestParser(payload).ParseProfile(target.Split('/')[2]);
+    }
+
+    private static void WriteGuardedCredential(Dictionary<string, object> request)
+    {
+        string target = RequiredString(request, "target");
+        string payload = RequiredString(request, "payload");
+        string stamp = RequiredString(request, "expectedStamp");
+        ValidateProfilePayload(target, payload);
+        byte[] bytes = Utf8.GetBytes(payload);
+        byte[] expectedHash = null;
+        byte[] writtenHash = null;
+        byte[] observed = null;
+        IntPtr targetPointer = IntPtr.Zero;
+        IntPtr blob = IntPtr.Zero;
+        try
+        {
+            CredentialExpectation expected = stamp == "missing" ? CredentialExpectation.Missing : CredentialExpectation.Present;
+            if (expected == CredentialExpectation.Present)
+            {
+                expectedHash = new byte[32];
+                for (int i = 0; i < expectedHash.Length; i++)
+                    expectedHash[i] = byte.Parse(stamp.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            }
+            writtenHash = CredentialStamp(bytes);
+            targetPointer = Marshal.StringToHGlobalUni(target);
+            if (bytes.Length != 0)
+            {
+                blob = Marshal.AllocHGlobal(bytes.Length);
+                Marshal.Copy(bytes, 0, blob, bytes.Length);
+            }
+            NativeCredential credential = new NativeCredential();
+            credential.Type = GenericCredential;
+            credential.TargetName = targetPointer;
+            credential.CredentialBlobSize = (uint)bytes.Length;
+            credential.CredentialBlob = blob;
+            credential.Persist = LocalMachinePersistence;
+            AssertProfilePin(request);
+            CredentialObservation observation;
+            try
+            {
+                observed = ReadProfileBlob(target);
+                ValidateProfilePayload(target, Utf8.GetString(observed));
+                observation = CredentialObservation.Found;
+            }
+            catch (Failure failure)
+            {
+                if (!IsAbsentCredentialRead(failure.Status, failure.NativeCode))
+                    throw;
+                observation = CredentialObservation.NotFound;
+            }
+            if (!CanWriteCredential(expected, expectedHash, observation, observed, true))
+                throw new Failure("denied");
+            AssertProfilePin(request);
+            // Native credential writes are upserts; another process can race this final check.
+            if (!CredWrite(ref credential, 0))
+                throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            AssertProfilePin(request);
+            if (observed != null)
+            {
+                Array.Clear(observed, 0, observed.Length);
+                observed = null;
+            }
+            observed = ReadProfileBlob(target);
+            ValidateProfilePayload(target, Utf8.GetString(observed));
+            AssertProfilePin(request);
+            if (!CanWriteCredential(CredentialExpectation.Present, writtenHash, CredentialObservation.Found, observed, true))
+                throw new Failure("denied");
+        }
+        finally
+        {
+            if (observed != null) Array.Clear(observed, 0, observed.Length);
+            if (expectedHash != null) Array.Clear(expectedHash, 0, expectedHash.Length);
+            if (writtenHash != null) Array.Clear(writtenHash, 0, writtenHash.Length);
+            if (blob != IntPtr.Zero)
+            {
+                for (int i = 0; i < bytes.Length; i++) Marshal.WriteByte(blob, i, 0);
+                Marshal.FreeHGlobal(blob);
+            }
+            if (targetPointer != IntPtr.Zero) Marshal.FreeHGlobal(targetPointer);
+            Array.Clear(bytes, 0, bytes.Length);
+        }
+    }
+
+    private static string[] EnumerateCredentialIds(string kind, bool strict)
+    {
         string prefix = "AutoCode/v1/" + kind + "/";
         IntPtr credentials = IntPtr.Zero;
         uint count = 0;
         try
         {
-            if (!CredEnumerate(prefix + "*", 0, out count, out credentials))
-            {
-                int error = Marshal.GetLastWin32Error();
-                if (error == 1168)
-                    return new string[0];
-                throw NativeFailure(error, false);
-            }
-            if (count > MaximumCredentials || (count != 0 && credentials == IntPtr.Zero))
-                throw new Failure("too_large");
-            if (count == 0)
-                return new string[0];
-
-            List<string> ids = new List<string>();
-            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
-            int totalBytes = 0;
-            for (int index = 0; index < (int)count; index++)
-            {
-                IntPtr credentialPointer = Marshal.ReadIntPtr(credentials, index * IntPtr.Size);
-                if (credentialPointer == IntPtr.Zero)
-                    throw new Failure("invalid");
-                NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(credentialPointer, typeof(NativeCredential));
-                if (credential.Type != GenericCredential || credential.TargetName == IntPtr.Zero)
-                    continue;
-                string target = Marshal.PtrToStringUni(credential.TargetName);
-                if (target == null || !target.StartsWith(prefix, StringComparison.Ordinal))
-                    continue;
-                string id = target.Substring(prefix.Length);
-                if (!Regex.IsMatch(id, @"\A[A-Z0-9_]+\z", RegexOptions.CultureInvariant) || !seen.Add(id))
-                    continue;
-                totalBytes += Utf8.GetByteCount(id) + 8;
-                if (totalBytes > ProtocolLimit - 4096)
-                    throw new Failure("too_large");
-                ids.Add(id);
-            }
-            return ids.ToArray();
+            // Strict inventory must not rely on native prefix-filter case matching.
+            bool success = CredEnumerate(strict ? null : prefix + "*", 0, out count, out credentials);
+            int error = success ? 0 : Marshal.GetLastWin32Error();
+            return ClassifyCredentialIds(kind, strict, success, error, count, credentials);
         }
         finally
         {
             if (credentials != IntPtr.Zero)
                 CredFree(credentials);
         }
+    }
+
+    private static string[] ClassifyCredentialIds(string kind, bool strict, bool success, int error, uint count, IntPtr credentials)
+    {
+        const int MaximumCredentials = 4096;
+        string prefix = "AutoCode/v1/" + kind + "/";
+        if (!success)
+        {
+            if (error == 1168)
+                return new string[0];
+            throw NativeFailure(error, false);
+        }
+        if (count > MaximumCredentials || (count != 0 && credentials == IntPtr.Zero))
+            throw new Failure("too_large");
+        if (count == 0)
+            return new string[0];
+
+        List<string> ids = new List<string>();
+        HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+        int totalBytes = 0;
+        for (int index = 0; index < (int)count; index++)
+        {
+            IntPtr credentialPointer = Marshal.ReadIntPtr(credentials, index * IntPtr.Size);
+            if (credentialPointer == IntPtr.Zero)
+                throw new Failure("invalid");
+            NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(credentialPointer, typeof(NativeCredential));
+            if (credential.TargetName == IntPtr.Zero)
+            {
+                if (strict)
+                    throw new Failure("invalid");
+                continue;
+            }
+            string target = Marshal.PtrToStringUni(credential.TargetName);
+            if (strict)
+            {
+                if (target == null)
+                    throw new Failure("invalid");
+                if (!target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (credential.Type != GenericCredential || !target.StartsWith(prefix, StringComparison.Ordinal))
+                    throw new Failure("invalid");
+            }
+            if (credential.Type != GenericCredential)
+                continue;
+            if (target == null || !target.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            string id = target.Substring(prefix.Length);
+            if (!Regex.IsMatch(id, @"\A[A-Z0-9_]+\z", RegexOptions.CultureInvariant) || !seen.Add(id))
+            {
+                if (strict)
+                    throw new Failure("invalid");
+                continue;
+            }
+            totalBytes += Utf8.GetByteCount(id) + 8;
+            if (totalBytes > ProtocolLimit - 4096)
+                throw new Failure("too_large");
+            ids.Add(id);
+        }
+        return ids.ToArray();
     }
 
     private static void WriteCredential(string target, string payload)
@@ -989,6 +1419,252 @@ public static class AutoCodeWindowsCredentials
         }
     }
 
+    private static bool IsAbsentProfileFileRead(string status, int? nativeCode)
+    {
+        return status == "missing" && nativeCode == ErrorFileNotFound;
+    }
+
+    private static SafeFileHandle AcquireProfileFileLock(PathPlan path, SecurityIdentifier sid)
+    {
+        string lockPath = Path.Combine(path.Parent, ".profiles.lock");
+        if (lockPath.Length > PathLimit)
+            throw new Failure("invalid");
+        byte[] descriptor = OwnerFileSecurity(sid).GetSecurityDescriptorBinaryForm();
+        IntPtr memory = Marshal.AllocHGlobal(descriptor.Length);
+        IntPtr attributesPointer = IntPtr.Zero;
+        try
+        {
+            Marshal.Copy(descriptor, 0, memory, descriptor.Length);
+            SecurityAttributes attributes = new SecurityAttributes();
+            attributes.Length = Marshal.SizeOf(typeof(SecurityAttributes));
+            attributes.SecurityDescriptor = memory;
+            attributes.InheritHandle = false;
+            attributesPointer = Marshal.AllocHGlobal(attributes.Length);
+            Marshal.StructureToPtr(attributes, attributesPointer, false);
+            SafeFileHandle handle = CreateFile(lockPath, DeleteAccess | ReadControl | ReadAttributes, 0,
+                attributesPointer, CreateNew, OpenReparsePoint | DeleteOnClose, IntPtr.Zero);
+            if (handle.IsInvalid)
+            {
+                int error = Marshal.GetLastWin32Error();
+                handle.Dispose();
+                if (error == ErrorFileExists || error == ErrorAlreadyExists)
+                    throw new Failure("locked");
+                throw NativeFailure(error, true);
+            }
+            try
+            {
+                VerifyFile(handle, 0, sid);
+                return handle;
+            }
+            catch
+            {
+                handle.Dispose();
+                throw;
+            }
+        }
+        finally
+        {
+            if (attributesPointer != IntPtr.Zero) Marshal.FreeHGlobal(attributesPointer);
+            Marshal.FreeHGlobal(memory);
+        }
+    }
+
+    private static byte[] ReadGuardedProfileFile(PathPlan path, PinnedPath pinned, SecurityIdentifier sid)
+    {
+        SafeFileHandle handle;
+        try
+        {
+            handle = OpenPath(path.FullPath, GenericRead | ReadControl, true);
+        }
+        catch (Failure failure)
+        {
+            if (IsAbsentProfileFileRead(failure.Status, failure.NativeCode))
+                return null;
+            throw;
+        }
+        using (handle)
+        {
+            VerifyFile(handle, FileLimit, sid);
+            pinned.Verify(sid);
+            byte[] buffer = new byte[FileLimit + 1];
+            try
+            {
+                int length = 0;
+                using (FileStream stream = new FileStream(handle, FileAccess.Read, 1, false))
+                {
+                    while (length < buffer.Length)
+                    {
+                        int count = stream.Read(buffer, length, Math.Min(BufferSize, buffer.Length - length));
+                        if (count == 0) break;
+                        length += count;
+                    }
+                    if (length > FileLimit) throw new Failure("too_large");
+                    if (VerifyFile(handle, FileLimit, sid).Size != (ulong)length) throw new Failure("failed");
+                    pinned.Verify(sid);
+                    byte[] result = new byte[length];
+                    Buffer.BlockCopy(buffer, 0, result, 0, length);
+                    return result;
+                }
+            }
+            finally
+            {
+                Array.Clear(buffer, 0, buffer.Length);
+            }
+        }
+    }
+
+    private static void ExecuteProfileFileTransaction(Action verifyPin, Func<IDisposable> acquireLock,
+        Func<byte[]> read, Action stage, Action commit, Action cleanup, CredentialExpectation expected, byte[] expectedHash)
+    {
+        verifyPin();
+        using (IDisposable ownedLock = acquireLock())
+        {
+            if (ownedLock == null) throw new Failure("failed");
+            byte[] current = null;
+            try
+            {
+                verifyPin();
+                current = read();
+                CredentialObservation observation = current == null ? CredentialObservation.NotFound : CredentialObservation.Found;
+                if (!CanWriteCredential(expected, expectedHash, observation, current, true))
+                    throw new Failure("denied");
+                stage();
+                verifyPin();
+                commit();
+            }
+            finally
+            {
+                if (current != null) Array.Clear(current, 0, current.Length);
+                cleanup();
+            }
+        }
+    }
+
+    private static PathPlan ValidateProfileFilePath(Dictionary<string, object> request)
+    {
+        PathPlan path = ValidatePath(RequiredString(request, "path"));
+        if (!string.Equals(Path.GetFileName(path.FullPath), "profiles.json", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(Path.GetFileName(path.Parent), "credentials", StringComparison.OrdinalIgnoreCase))
+            throw new Failure("invalid");
+        return path;
+    }
+
+    private static Dictionary<string, object> ReadStampedProfileFile(Dictionary<string, object> request, SecurityIdentifier sid)
+    {
+        AssertProfilePin(request);
+        PathPlan path = ValidateProfileFilePath(request);
+        byte[] bytes = null;
+        byte[] hash = null;
+        try
+        {
+            try
+            {
+                using (PinnedPath pinned = PinParents(path, false, sid))
+                    bytes = ReadGuardedProfileFile(path, pinned, sid);
+            }
+            catch (Failure failure)
+            {
+                AssertProfilePin(request);
+                if (!IsAbsentProfileFileRead(failure.Status, failure.NativeCode))
+                    throw;
+            }
+            AssertProfilePin(request);
+            if (bytes == null)
+                return FailureResponse(new Failure("missing", null, ErrorFileNotFound));
+            hash = CredentialStamp(bytes);
+            AssertProfilePin(request);
+            Dictionary<string, object> result = WithPayload(Convert.ToBase64String(bytes));
+            result.Add("stamp", BitConverter.ToString(hash).Replace("-", ""));
+            return result;
+        }
+        finally
+        {
+            if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
+            if (hash != null) Array.Clear(hash, 0, hash.Length);
+        }
+    }
+
+    private static void WriteGuardedProfileFile(Dictionary<string, object> request, SecurityIdentifier sid)
+    {
+        AssertProfilePin(request);
+        PathPlan path = ValidateProfileFilePath(request);
+        string payload = RequiredString(request, "payload");
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(payload); }
+        catch (FormatException) { throw new Failure("invalid"); }
+        byte[] expectedHash = null;
+        try
+        {
+            if (bytes.Length > FileLimit) throw new Failure("too_large");
+            if (!string.Equals(Convert.ToBase64String(bytes), payload, StringComparison.Ordinal)) throw new Failure("invalid");
+            string stamp = RequiredString(request, "expectedStamp");
+            CredentialExpectation expected = stamp == "missing" ? CredentialExpectation.Missing : CredentialExpectation.Present;
+            if (expected == CredentialExpectation.Present)
+            {
+                expectedHash = new byte[32];
+                for (int i = 0; i < expectedHash.Length; i++)
+                    expectedHash[i] = byte.Parse(stamp.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            }
+            string temp = Path.Combine(path.Parent, TempPrefix + Guid.NewGuid().ToString("N") + TempSuffix);
+            if (temp.Length > PathLimit || string.Equals(temp, path.FullPath, StringComparison.OrdinalIgnoreCase))
+                throw new Failure("invalid");
+            using (PinnedPath pinned = PinParents(path, true, sid))
+            {
+                SafeFileHandle destination = null;
+                bool ownTemp = false;
+                HandleInformation written = new HandleInformation();
+                ExecuteProfileFileTransaction(
+                    delegate { AssertProfilePin(request); },
+                    delegate { pinned.Verify(sid); return AcquireProfileFileLock(path, sid); },
+                    delegate { return ReadGuardedProfileFile(path, pinned, sid); },
+                    delegate {
+                        destination = OpenDestination(path, FileLimit, sid);
+                        pinned.Verify(sid);
+                        using (FileStream stream = new FileStream(temp, FileMode.CreateNew, FileSystemRights.FullControl,
+                            FileShare.None, BufferSize, FileOptions.WriteThrough, OwnerFileSecurity(sid)))
+                        {
+                            ownTemp = true;
+                            VerifyFile(stream.SafeFileHandle, FileLimit, sid);
+                            stream.Write(bytes, 0, bytes.Length);
+                            stream.Flush(true);
+                            written = VerifyFile(stream.SafeFileHandle, FileLimit, sid);
+                            if (written.Size != (ulong)bytes.Length) throw new Failure("failed");
+                        }
+                        pinned.Verify(sid);
+                        if (destination != null)
+                        {
+                            VerifyFile(destination, FileLimit, sid);
+                            destination.Dispose();
+                            destination = null;
+                        }
+                    },
+                    delegate {
+                        // Standalone writers do not honor this lock and can race this replacement.
+                        if (!MoveFileEx(temp, path.FullPath, ReplaceExisting | WriteThrough))
+                            throw NativeFailure(Marshal.GetLastWin32Error(), true);
+                        ownTemp = false;
+                        using (SafeFileHandle committed = OpenPath(path.FullPath, ReadAttributes | ReadControl, true))
+                        {
+                            HandleInformation current = VerifyFile(committed, FileLimit, sid);
+                            if (current.VolumeSerialNumber != written.VolumeSerialNumber ||
+                                current.FileIndexHigh != written.FileIndexHigh || current.FileIndexLow != written.FileIndexLow ||
+                                current.Size != written.Size) throw new Failure("denied");
+                            pinned.Verify(sid);
+                        }
+                    },
+                    delegate {
+                        if (destination != null) destination.Dispose();
+                        if (ownTemp) DeleteFile(temp);
+                    }, expected, expectedHash);
+            }
+        }
+        finally
+        {
+            if (expectedHash != null) Array.Clear(expectedHash, 0, expectedHash.Length);
+            Array.Clear(bytes, 0, bytes.Length);
+        }
+    }
+
     private static void WriteProtectedFile(PathPlan path, string payload, int maxBytes, SecurityIdentifier sid)
     {
         int length = Utf8.GetByteCount(payload);
@@ -1106,7 +1782,7 @@ public static class AutoCodeWindowsCredentials
         return response;
     }
 
-    // A flat schema parser rejects duplicate fields and noninteger values instead of coercing JavaScriptSerializer input.
+    // Request frames and profile envelopes reject duplicate fields instead of coercing JSON input.
     private sealed class RequestParser
     {
         private readonly string text;
@@ -1146,6 +1822,78 @@ public static class AutoCodeWindowsCredentials
             if (position != text.Length)
                 throw new Failure("invalid");
             return fields;
+        }
+
+        public void ParseProfile(string kind)
+        {
+            Dictionary<string, object> envelope = new Dictionary<string, object>(StringComparer.Ordinal);
+            Expect('{');
+            do
+            {
+                string key = ReadString();
+                if (envelope.ContainsKey(key) || envelope.Count >= 3)
+                    throw new Failure("invalid");
+                Expect(':');
+                SkipWhitespace();
+                object value;
+                if (key == "version")
+                    value = ReadInteger();
+                else if (key == "kind")
+                    value = ReadString();
+                else if (key == "fields")
+                    value = ReadProfileFields();
+                else
+                    throw new Failure("invalid");
+                envelope.Add(key, value);
+                SkipWhitespace();
+                if (Take('}'))
+                    break;
+                Expect(',');
+            } while (true);
+            SkipWhitespace();
+            object version;
+            object actualKind;
+            object fieldValues;
+            if (position != text.Length || envelope.Count != 3 ||
+                !envelope.TryGetValue("version", out version) || !(version is int) || (int)version != 1 ||
+                !envelope.TryGetValue("kind", out actualKind) || !(actualKind is string) || (string)actualKind != kind ||
+                !envelope.TryGetValue("fields", out fieldValues))
+                throw new Failure("invalid");
+            Dictionary<string, string> fields = fieldValues as Dictionary<string, string>;
+            if (fields == null)
+                throw new Failure("invalid");
+            string[] allowed = kind == "ssh" ? new string[] { "host", "username", "port", "keyfile", "agent", "password", "keypass" } :
+                kind == "db" ? new string[] { "connection", "username", "password" } : new string[] { "authorization", "username", "password" };
+            foreach (string key in fields.Keys)
+                if (Array.IndexOf(allowed, key) < 0)
+                    throw new Failure("invalid");
+            string required;
+            if (kind == "ssh" && (!fields.TryGetValue("host", out required) || required.Trim().Length == 0) ||
+                kind == "db" && (!fields.TryGetValue("connection", out required) || required.Trim().Length == 0) ||
+                kind == "rest" && !fields.ContainsKey("authorization") &&
+                    (!fields.ContainsKey("username") || !fields.ContainsKey("password")))
+                throw new Failure("invalid");
+        }
+
+        private Dictionary<string, string> ReadProfileFields()
+        {
+            Dictionary<string, string> fields = new Dictionary<string, string>(StringComparer.Ordinal);
+            Expect('{');
+            SkipWhitespace();
+            if (Take('}'))
+                return fields;
+            do
+            {
+                string key = ReadString();
+                if (fields.ContainsKey(key) || fields.Count >= 7)
+                    throw new Failure("invalid");
+                Expect(':');
+                fields.Add(key, ReadString());
+                SkipWhitespace();
+                if (Take('}'))
+                    return fields;
+                Expect(',');
+            } while (true);
         }
 
         private string ReadString()
@@ -1233,7 +1981,8 @@ public static class AutoCodeWindowsCredentials
 
         private void SkipWhitespace()
         {
-            while (position < text.Length && (text[position] == ' ' || text[position] == '\t'))
+            while (position < text.Length && (text[position] == ' ' || text[position] == '\t' ||
+                text[position] == '\r' || text[position] == '\n'))
                 position++;
         }
 
