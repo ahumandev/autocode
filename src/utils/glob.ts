@@ -1,4 +1,3 @@
-import { Glob } from "bun"
 import { existsSync, statSync } from "node:fs"
 import { isAbsolute, posix, relative, resolve, win32 } from "node:path"
 
@@ -52,6 +51,10 @@ export async function expandGlob(
 
     const scanCwd = isAbsolute(pattern) ? absoluteScanCwd(pattern) : cwd
 
+    if (!process.versions.bun) {
+        throw new Error("Glob expansion requires OpenCode to run under Bun.")
+    }
+    const { Glob } = await import("bun")
     const glob = new Glob(pattern)
     const relPaths: string[] = []
     for await (const rel of glob.scan({

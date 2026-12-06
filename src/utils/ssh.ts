@@ -1,5 +1,5 @@
 import { promises as nodeFs } from "node:fs"
-import { Client } from "ssh2"
+import { createRequire } from "node:module"
 import type { ConnectConfig, FileEntryWithStats, Stats } from "ssh2"
 import { createAbortResponse, createErrorResponse } from "./tools"
 import {
@@ -617,6 +617,8 @@ function applyAuth(connectConfig: ConnectConfig, auth: SshAuthChoice): void {
 }
 
 function createDefaultSshClient(): SshClientLike {
+    // Loading ssh2 can initialize optional native addons; defer that to SSH use.
+    const { Client } = createRequire(import.meta.url)("ssh2") as typeof import("ssh2")
     return new Client() as unknown as SshClientLike
 }
 

@@ -83,6 +83,7 @@ async function createScriptFixture(): Promise<string> {
 async function createArtifactFixture(): Promise<string> {
     const root = await createScriptFixture()
     await writeFixtureFile(root, "package.json", JSON.stringify({
+        type: "module",
         main: "./dist/plugin.js",
         types: "./dist/plugin.d.ts",
         private: false,
@@ -92,7 +93,7 @@ async function createArtifactFixture(): Promise<string> {
     await writeFixtureFile(root, "src/skills/builtin/SKILL.md", fixtureSkillContent)
     await writeFixtureFile(root, "src/skills/builtin/references/support.md", "Built-in support asset\n")
     await writeFixtureFile(root, "src/skills/builtin/ignored.test.ts", "export {}\n")
-    await writeFixtureFile(root, "dist/plugin.js", "export {}\n")
+    await writeFixtureFile(root, "dist/plugin.js", 'export default { id: "autocode", setup() {} }\n')
     await writeFixtureFile(root, "dist/plugin.d.ts", "export {}\n")
     const copied = await runScript(root, "copy-skill-sources.ts")
     expect(copied.exitCode).toBe(0)

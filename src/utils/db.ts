@@ -1,4 +1,3 @@
-import { SQL } from "bun"
 import { createRuntimeCredentialResolver } from "@/credentials/runtime"
 import type { CredentialResolver, DbCredentialProfile } from "@/credentials/types"
 import { normalizeCredentialId, resolveCredentialProfile } from "@/credentials/lookup"
@@ -357,7 +356,11 @@ function getSqliteFilename(connection: string): string {
 }
 
 export async function defaultDbClientFactory(config: DbConfig): Promise<DbClient> {
-    const sqlClient = createBunSqlClient(config)
+    if (!process.versions.bun) {
+        throw new Error("Database tools require OpenCode to run under Bun.")
+    }
+    const { SQL } = await import("bun")
+    const sqlClient = createBunSqlClient(config, SQL)
 
     return {
         async close(): Promise<void> {
@@ -402,7 +405,7 @@ function resolveTls(connection: string): boolean | { rejectUnauthorized: boolean
     return { rejectUnauthorized: false }
 }
 
-function createBunSqlClient(config: DbConfig): BunSqlClient {
+function createBunSqlClient(config: DbConfig, SQL: typeof import("bun").SQL): BunSqlClient {
     if (config.adapter === "sqlite") {
         return new SQL({
             adapter: "sqlite",
