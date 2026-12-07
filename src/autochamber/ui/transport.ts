@@ -196,6 +196,8 @@ export type ProfileSummary = {
         readonly writable: boolean
         readonly issues: readonly UiIssue[]
         readonly fields: Readonly<Record<ProfileField<K>, boolean>>
+        readonly values?: K extends "ssh" ? Readonly<Partial<Record<"host" | "username" | "port" | "keyfile" | "agent", string>>>
+            : K extends "db" ? Readonly<Partial<Record<"connection" | "username", string>>> : never
         readonly provider?: ResolvedProvider
         readonly revision?: string
     }
@@ -231,11 +233,19 @@ export type ProfileWrite = {
         readonly revision?: string
         readonly provider: ResolvedProvider
         readonly expectedPolicy?: ProviderPolicy
-        readonly confirmed: true
+        readonly confirmed?: boolean
         readonly plaintextConsent: boolean
         readonly fields: Readonly<Partial<Record<ProfileField<K>, ProfileFieldOperation>>>
     }
 }[ProfileKind]
+
+export interface ProfileDelete {
+    readonly kind: ProfileKind
+    readonly id: string
+    readonly provider: ResolvedProvider
+    readonly revision: string
+    readonly confirmed: true
+}
 
 export interface AutoChamberTransport {
     browseDirectories?(directory?: string): Promise<UiResult<DirectoryListing>>
@@ -243,4 +253,5 @@ export interface AutoChamberTransport {
     writeSetting(request: SettingWrite): Promise<UiResult<void>>
     readProfiles(): Promise<UiResult<ProfilesSnapshot>>
     writeProfile(request: ProfileWrite): Promise<UiResult<void>>
+    deleteProfile?(request: ProfileDelete): Promise<UiResult<void>>
 }

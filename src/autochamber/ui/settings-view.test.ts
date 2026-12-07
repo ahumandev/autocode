@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { mountSettings } from "./settings-view.js"
 import { clearPrivateProfileInputs, hasPrivateProfileInputs, mountProfiles } from "./profiles-view.js"
 import { createDirectoryTransition } from "./directory-transition.js"
@@ -9,6 +10,13 @@ import * as toastModule from "./toast.js"
 import * as guestActions from "./guest-actions.js"
 import type { ProfileDraft } from "./drafts.js"
 import type { AutoChamberTransport, ScopeView, SettingsSnapshot, UiResult } from "./transport.js"
+
+test("settings label grids align and stack on narrow screens", () => {
+    const css = readFileSync(new URL("./styles.css", import.meta.url), "utf8")
+    expect(css).toMatch(/\.setting-controls,\s*\.setting-controls > label\s*\{\s*grid-template-columns: minmax\(15rem, 1\.5fr\) minmax\(0, 1fr\);/)
+    expect(css).toMatch(/\.setting-controls > label:only-child\s*\{\s*grid-column: 1 \/ -1;/)
+    expect(css).toMatch(/@media \(max-width: 40rem\)\s*\{\s*\.setting-controls,\s*\.setting-controls > label,\s*\.permission-row\s*\{\s*grid-template-columns: minmax\(0, 1fr\);/)
+})
 
 class FakeElement {
     constructor(readonly tag: string = "") {}
@@ -1697,7 +1705,7 @@ describe("settings request invalidation", () => {
         await view.refresh()
         const restored = find(root, (node): boolean => node.tag === "form")
         expect(restored && find(root, (node): boolean => node.attributes.get("aria-label") === "Profile ID")?.value).toBe("DRAFT")
-        expect(texts(root)).toContain("Non-secret draft restored. Re-enter any secret values and confirm the write.")
+        expect(texts(root)).toContain("Non-secret draft restored. Re-enter any secret values.")
         expect(texts(toastRegion)).toContain("Profiles refreshed")
         await view.refresh()
         expect(toastRegion.children).toEqual([])
@@ -3293,20 +3301,17 @@ describe("settings request invalidation", () => {
         port = find(root, (node): boolean => node.attributes.get("aria-label") === "New Port")
         const form = find(root, (node): boolean => node.tag === "form")
         const checks = form && findAll(form, (node): boolean => node.tag === "input" && node.type === "checkbox")
-        if (!port || !form || !checks || checks.length !== 2) throw new Error("Restored controls unavailable")
+        if (!port || !form || !checks || checks.length !== 1) throw new Error("Restored controls unavailable")
         expect(port.value).toBe("0022")
         port.value = "65536"
         checks[0].checked = true
-        checks[1].checked = true
+        form.trigger("submit")
+        expect(writes).toEqual([])
+        port.value = "0022"
         form.trigger("submit")
         expect(writes).toEqual([])
         port.value = "0022"
         checks[0].checked = true
-        form.trigger("submit")
-        expect(writes).toEqual([])
-        port.value = "0022"
-        checks[0].checked = true
-        checks[1].checked = true
         form.trigger("submit")
         expect(writes[0]).toMatchObject({ fields: { port: { op: "set", value: "0022" } } })
         expect(writes[0]?.plaintextConsent).toBe(true)
@@ -3337,7 +3342,7 @@ describe("settings request invalidation", () => {
         const agentAction = find(form, (node): boolean => node.attributes.get("aria-label") === "Action for Agent")
         const port = find(form, (node): boolean => node.attributes.get("aria-label") === "New Port")
         const checks = findAll(form, (node): boolean => node.tag === "input" && node.type === "checkbox")
-        if (!host || !hostAction || !agent || !agentAction || !port || checks.length !== 2) throw new Error("Controls unavailable")
+        if (!host || !hostAction || !agent || !agentAction || !port || checks.length !== 1) throw new Error("Controls unavailable")
         expect(port.placeholder).toBe(String(DEFAULT_SSH_PORT))
         expect(port.value).toBe("")
         hostAction.value = "set"
@@ -3345,7 +3350,6 @@ describe("settings request invalidation", () => {
         agentAction.value = "set"
         agent.value = "synthetic-agent"
         checks[0].checked = true
-        checks[1].checked = true
         form.trigger("submit")
         expect(writes).toHaveLength(1)
         expect("port" in writes[0].fields).toBe(false)
@@ -3405,24 +3409,17 @@ describe("settings request invalidation", () => {
         const action = group && find(group, (node): boolean => node.tag === "select")
         const secret = group && find(group, (node): boolean => node.tag === "input")
         const checks = findAll(form, (node): boolean => node.tag === "input" && node.type === "checkbox")
-        if (!action || !secret || checks.length !== 2) throw new Error("Controls unavailable")
+        if (!action || !secret || checks.length !== 1) throw new Error("Controls unavailable")
         action.value = "set"
         secret.value = "synthetic-secret"
-        checks[0].checked = true
-        form.trigger("submit")
-        expect(writes).toHaveLength(0)
-        expect(secret.value).toBe("")
-        secret.value = "synthetic-secret"
-        checks[1].checked = true
         form.trigger("submit")
         expect(writes).toHaveLength(0)
         expect(secret.value).toBe("")
         secret.value = "synthetic-secret"
         checks[0].checked = true
-        checks[1].checked = true
         form.trigger("submit")
         expect(writes).toHaveLength(1)
-        expect(writes[0]).toMatchObject({ confirmed: true, plaintextConsent: true, fields: { authorization: { op: "set", value: "synthetic-secret" } } })
+        expect(writes[0]).toMatchObject({ plaintextConsent: true, fields: { authorization: { op: "set", value: "synthetic-secret" } } })
         expect(secret.value).toBe("")
         expect(JSON.stringify([...drafts.values()])).not.toContain("synthetic-secret")
         dispose()
@@ -3473,8 +3470,8 @@ describe("settings request invalidation", () => {
         }
         const cases = [
             { kind: "REST", fields: ["authorization", "password"] },
-            { kind: "SSH", fields: ["host", "password", "keypass"] },
-            { kind: "DB", fields: ["connection", "password"] },
+            { kind: "SSH", fields: ["password", "keypass"] },
+            { kind: "DB", fields: ["password"] },
         ]
         for (const item of cases) {
             const root = new FakeElement()

@@ -5,7 +5,7 @@ import { createToast } from "./toast.js"
 import * as guestActions from "./guest-actions.js"
 import type { ProfileDraft, ProfileDrafts } from "./drafts.js"
 import type {
-    AutoChamberTransport, ProfileFieldOperation, ProfileKind, ProfileSummary, ProfileWrite, ProfilesSnapshot, ResolvedProvider, UiIssue,
+    AutoChamberTransport, ProfileDelete, ProfileFieldOperation, ProfileKind, ProfileSummary, ProfileWrite, ProfilesSnapshot, ResolvedProvider, UiIssue,
 } from "./transport.js"
 
 type FieldName = (typeof PROFILE_FIELDS)[ProfileKind][number]
@@ -23,7 +23,7 @@ const FIELD_LABELS: Record<FieldName, string> = {
     authorization: "Authorization", username: "Username", password: "Password", host: "Host",
     port: "Port", keyfile: "Keyfile", agent: "Agent", keypass: "Key passphrase", connection: "Connection",
 }
-const PRIVATE_FIELDS: readonly FieldName[] = ["authorization", "host", "password", "keypass", "connection"]
+const PRIVATE_FIELDS: readonly FieldName[] = ["authorization", "password", "keypass"]
 const PRIVATE_INPUT_SELECTOR = 'input[data-autochamber-private], input[type="password"]'
 
 export function hasPrivateProfileInputs(root: HTMLElement): boolean {
@@ -109,6 +109,13 @@ function presence(row: ProfileSummary | undefined, field: FieldName): boolean {
     if (row === undefined) return false
     const fields: Readonly<Partial<Record<FieldName, boolean>>> = row.fields
     return fields[field] === true
+}
+
+function profileValue(row: ProfileSummary | undefined, field: FieldName): string | undefined {
+    if (row?.kind === "db" && (field === "connection" || field === "username")) return row.values?.[field]
+    if (row?.kind === "ssh" && (field === "host" || field === "username" || field === "port"
+        || field === "keyfile" || field === "agent")) return row.values?.[field]
+    return undefined
 }
 
 function validPresence(kind: ProfileKind, present: Readonly<Partial<Record<FieldName, boolean>>>): boolean {
@@ -326,7 +333,8 @@ export function mountProfiles(
             activeSelection = selection
             editor.append(element("p", `Profile ID: ${row.id}; provider: ${providerText(provider, false)}. Updating is unavailable.`, "notice"))
             for (const field of PROFILE_FIELDS[kind]) {
-                editor.append(element("p", `${FIELD_LABELS[field]}: ${presence(row, field) ? "Configured" : "Not configured"}`, "metadata"))
+                const value = profileValue(row, field)
+                editor.append(element("p", `${FIELD_LABELS[field]}: ${value ?? (presence(row, field) ? "Configured" : "Not configured")}`, "metadata"))
             }
             addIssues(editor, row.issues)
             setStatus("Selected profile is read-only or its provider or revision is unavailable.")
@@ -439,7 +447,10 @@ export function mountProfiles(
         fieldset.append(element("p", `Profile ID: ${id}`))
         fieldset.append(element("p", `${row === undefined ? "Create destination" : "Credential provider"}: ${providerText(fixedProvider, false)}`))
         fieldset.append(element("p", KIND_HELP[kind], "notice"))
-        fieldset.append(element("p", "New private values are visible while typing. Stored values are never displayed.", "notice"))
+        fieldset.append(element("p", kind === "ssh"
+            ? "Stored non-secret values are displayed. Password and key passphrase values are masked and never displayed."
+            : kind === "db" ? "Stored connection and username are displayed. Password values are masked and never displayed."
+                : "Stored private values are never displayed; new password values are masked.", "notice"))
         fieldset.append(element("p", "IDs use ASCII letters, digits, and underscores and normalize to uppercase.", "metadata"))
         const controls: Partial<Record<FieldName, FieldControls>> = {}
         const grid = element("div", undefined, "credentials-field-list")
@@ -462,8 +473,10 @@ export function mountProfiles(
             const input = element("input")
             input.setAttribute("aria-label", `New ${FIELD_LABELS[field]}`)
             const isPrivate = PRIVATE_FIELDS.includes(field)
-            input.type = field === "port" ? "number" : "text"
-            if (isPrivate && presence(row, field)) input.placeholder = "•••••••• (configured; unchanged)"
+            const storedValue = profileValue(row, field)
+            input.type = field === "port" ? "number" : field === "password" || field === "keypass" ? "password" : "text"
+            if (storedValue !== undefined) input.value = storedValue
+            if (isPrivate && storedValue === undefined && presence(row, field)) input.placeholder = "•••••••• (configured; unchanged)"
             if (field === "port") {
                 input.min = "1"
                 input.max = "65535"
@@ -477,10 +490,11 @@ export function mountProfiles(
                 action.value = input.value ? "set" : "omit"
             })
             action.addEventListener("change", (): void => {
-                if (action.value !== "set") input.value = ""
+                if (action.value === "keep") input.value = storedValue ?? ""
+                else if (action.value !== "set") input.value = ""
                 input.disabled = row !== undefined && action.value !== "set"
-                if (isPrivate) input.placeholder = action.value === "set" ? "New value (visible)"
-                    : presence(row, field) ? "•••••••• (configured; unchanged)" : ""
+                if (isPrivate) input.placeholder = action.value === "set" ? (input.type === "password" ? "New value" : "New value (visible)")
+                    : storedValue === undefined && presence(row, field) ? "•••••••• (configured; unchanged)" : ""
             })
             fieldRow.append(fieldName, input, action)
             group.append(fieldRow)
@@ -488,11 +502,6 @@ export function mountProfiles(
             controls[field] = { action, input }
         }
         fieldset.append(grid)
-        const confirmationLabel = element("label", undefined, "field")
-        const confirmation = element("input")
-        confirmation.type = "checkbox"
-        confirmationLabel.append(confirmation, document.createTextNode("Confirm this profile write."))
-        fieldset.append(confirmationLabel)
         const consent = element("input")
         consent.type = "checkbox"
         const consentLabel = element("label", undefined, "notice")
@@ -510,6 +519,27 @@ export function mountProfiles(
         const submit = element("button", row === undefined ? "Create" : "Update")
         submit.type = "button"
         formActions.append(submit)
+        if (row !== undefined) {
+            const revision = rowRevision(current, row)
+            const prompt = element("div", undefined, "actions")
+            prompt.hidden = true
+            prompt.append(element("p", `Delete ${KIND_LABELS[kind]} profile ${id}?`))
+            const confirmDelete = button("Confirm delete", (): void => {
+                if (pending || disposed || readOnly || snapshot !== current || revision === undefined
+                    || normalizedId(kind, idInput?.value ?? "") !== id || kindInput?.value !== kind) return
+                closeEditor()
+                void remove({ kind, id, provider: fixedProvider, revision, confirmed: true })
+            })
+            const cancelDelete = button("Cancel delete", (): void => { prompt.hidden = true })
+            prompt.append(confirmDelete, cancelDelete)
+            const deleteButton = button("Delete", (): void => { prompt.hidden = false })
+            deleteButton.disabled = transport?.deleteProfile === undefined || revision === undefined
+            formActions.append(deleteButton)
+            trackControl(deleteButton, editorControls)
+            trackControl(confirmDelete, editorControls)
+            trackControl(cancelDelete, editorControls)
+            fieldset.append(prompt)
+        }
         const cancel = guestActions.mountGuestAction(formActions, {
             label: "Cancel",
             variant: "outline",
@@ -524,7 +554,6 @@ export function mountProfiles(
                 const control = controls[field]
                 if (control !== undefined) control.input.value = ""
             }
-            confirmation.checked = false
             consent.checked = false
         }
         captureEditor = (): ProfileDraft => {
@@ -548,7 +577,7 @@ export function mountProfiles(
                 control.input.disabled = row !== undefined && control.action.value !== "set"
                 if (!PRIVATE_FIELDS.includes(field)) control.input.value = saved.value
             }
-            setStatus("Non-secret draft restored. Re-enter any secret values and confirm the write.")
+            setStatus("Non-secret draft restored. Re-enter any secret values.")
         }
         for (const field of PROFILE_FIELDS[kind]) {
             const control = controls[field]
@@ -557,22 +586,14 @@ export function mountProfiles(
                 trackControl(control.input, editorControls)
             }
         }
-        trackControl(confirmation, editorControls)
         trackControl(consent, editorControls)
         trackControl(submit, editorControls)
-        form.addEventListener("input", (event: Event): void => {
-            if (event.target !== confirmation) confirmation.checked = false
-        })
-        form.addEventListener("change", (event: Event): void => {
-            if (event.target !== confirmation) confirmation.checked = false
-        })
         function submitProfile(event: Event): void {
             event.preventDefault()
             if (readOnly) return
             const target = fixedProvider
             const needsConsent = target === "text"
                 || (current.providers === undefined && current.plaintextDisposition === "required")
-            const confirmed = confirmation.checked
             const consented = needsConsent && consent.checked
             const fields: Partial<Record<FieldName, ProfileFieldOperation>> = {}
             const present: Partial<Record<FieldName, boolean>> = {}
@@ -589,8 +610,8 @@ export function mountProfiles(
                     present[field] = true
                     changed = true
                     if (value.trim() === "") invalidValue = true
-                    if (field === "port" && (!/^[0-9]+$/.test(value.trim())
-                        || Number(value.trim()) < 1 || Number(value.trim()) > 65535)) invalidValue = true
+                    if (field === "port" && (!/^[0-9]+$/.test(value)
+                        || Number(value) < 1 || Number(value) > 65535)) invalidValue = true
                 } else if (operation === "clear") {
                     fields[field] = { op: "clear" }
                     present[field] = false
@@ -608,14 +629,14 @@ export function mountProfiles(
                 setStatus("Check profile ID, field changes, and required fields; entered values were cleared.")
                 return
             }
-            if (!confirmed || (needsConsent && !consented)) {
-                setStatus("Confirmation and any required plaintext consent are required; entered values were cleared.")
+            if (needsConsent && !consented) {
+                setStatus("Plaintext consent is required; entered values were cleared.")
                 return
             }
             const request: ProfileWrite = {
                 kind, id, mode: row === undefined ? "create" : "update",
                 revision: row === undefined ? current.revision : rowRevision(current, row),
-                provider: target, confirmed: true, plaintextConsent: consented, fields,
+                provider: target, plaintextConsent: consented, fields,
                 ...(row === undefined ? { expectedPolicy: current.policy } : {}),
             }
             closeEditor()
@@ -638,6 +659,35 @@ export function mountProfiles(
         render()
         try {
             const result = await transport.writeProfile(request)
+            if (disposed || token !== generation) return
+            snapshot = undefined
+            if (result.ok) {
+                pending = false
+                await refresh()
+                return
+            }
+            setStatus(`${issueText(result.issue)} Refresh before writing again.`)
+        } catch {
+            if (!disposed && token === generation) {
+                snapshot = undefined
+                setStatus(`${issueText({ code: "failed" })} Refresh before writing again.`)
+            }
+        } finally {
+            if (!disposed && token === generation) {
+                pending = false
+                render()
+            }
+        }
+    }
+
+    async function remove(request: ProfileDelete): Promise<void> {
+        if (disposed || pending || transport?.deleteProfile === undefined) return
+        pending = true
+        const token = ++generation
+        setStatus("Deleting profile.")
+        render()
+        try {
+            const result = await transport.deleteProfile(request)
             if (disposed || token !== generation) return
             snapshot = undefined
             if (result.ok) {

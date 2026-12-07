@@ -292,6 +292,17 @@ describe("Windows credential provider with fake transport", (): void => {
                         stored.set(request.target, request.payload)
                         return { version: 1, status: "ok" }
                     }
+                    if (request.operation === "profile-delete") {
+                        if (options.expectedSid !== observedSid || request.authenticationId !== observedAuthenticationId) {
+                            throw new WindowsCredentialProcessError("denied")
+                        }
+                        const current = stored.get(request.target)
+                        if (current === undefined || request.expectedStamp !== createHash("sha256").update(current, "utf8").digest("hex").toUpperCase()) {
+                            throw new WindowsCredentialProcessError("denied")
+                        }
+                        stored.delete(request.target)
+                        return { version: 1, status: "ok" }
+                    }
                     if (request.operation === "delete") {
                         return stored.delete(request.target)
                             ? { version: 1, status: "ok" }
@@ -300,7 +311,7 @@ describe("Windows credential provider with fake transport", (): void => {
                     throw new Error("Unexpected operation")
                 },
             }))
-            const { createWindowsCredentialProvider, createWindowsProfileProvider, deleteWindowsProfile,
+            const { createWindowsCredentialProvider, createWindowsProfileProvider, deleteGuardedWindowsProfile, deleteWindowsProfile,
                 getWindowsCredentialIdentity, getWindowsProfileStamp, writeGuardedWindowsProfile, writeWindowsProfile } =
                 await import(${JSON.stringify(WINDOWS_PATH)})
             const profiles = {
@@ -333,7 +344,10 @@ describe("Windows credential provider with fake transport", (): void => {
             const guardStamp = createHash("sha256").update(stored.get(guardTarget), "utf8").digest("hex").toUpperCase()
             await writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "replacement" }, guardPin, guardStamp)
             await rejected(() => writeGuardedWindowsProfile("rest", "GUARDED", { authorization: "other" }, guardPin, guardStamp), "denied", [])
-            stored.delete(guardTarget)
+            await rejected(() => deleteGuardedWindowsProfile("rest", "GUARDED", guardPin, guardStamp), "denied", [])
+            const finalStamp = createHash("sha256").update(stored.get(guardTarget), "utf8").digest("hex").toUpperCase()
+            await deleteGuardedWindowsProfile("rest", "GUARDED", guardPin, finalStamp)
+            expect(stored.has(guardTarget)).toBe(false)
             for (const kind of ["ssh", "db", "rest"]) {
                 const id = kind === "ssh" ? "test-id" : "TEST_ID"
                 const target = "AutoCode/v1/" + kind + "/TEST_ID"
@@ -659,12 +673,8 @@ describe("Windows credential provider with fake transport", (): void => {
             expect(plaintextWrites.length).toBe(beforeCollisionPlaintext)
             stored.delete(sshTarget)
             expect((await service.createCredentialProfile({ ...input, provider: "text", confirmPlaintext: true })).error.code).toBe("provider_unavailable")
-            expect((await service.updateCredentialProfile({
-                kind: "rest", id: "api", provider: "windows", revision: created.data.revision,
-                fields: { authorization: { op: "set", value: "new" } },
-            })).error.code).toBe("confirmation_required")
             const updated = await service.updateCredentialProfile({
-                kind: "rest", id: "api", provider: "windows", revision: created.data.revision, confirm: true,
+                kind: "rest", id: "api", provider: "windows", revision: created.data.revision,
                 fields: { authorization: { op: "set", value: "new" } },
             })
             expect(updated.ok).toBe(true)

@@ -22,6 +22,7 @@ export interface AutoChamberServiceHandlers {
   listProfiles?: ReadHandler;
   createProfile?: WriteHandler;
   patchProfile?: WriteHandler;
+  deleteProfile?: WriteHandler;
 }
 
 export interface AutoChamberServiceServerOptions {
@@ -257,6 +258,7 @@ export function createAutoChamberServiceServer(options: AutoChamberServiceServer
   if (handlers?.listProfiles) routes["/profiles"].push({ method: "GET", status: 200, read: handlers.listProfiles });
   if (handlers?.createProfile) routes["/profiles"].push({ method: "POST", status: 201, write: handlers.createProfile });
   if (handlers?.patchProfile) routes["/profiles"].push({ method: "PATCH", status: 200, write: handlers.patchProfile });
+  if (handlers?.deleteProfile) routes["/profiles"].push({ method: "DELETE", status: 200, write: handlers.deleteProfile });
 
   const server = createServer({
     maxHeaderSize: 16 * 1024,

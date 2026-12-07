@@ -24,7 +24,7 @@ const SETTINGS_MESSAGES: Readonly<Record<SettingsErrorCode, string>> = {
 
 const CREDENTIAL_MESSAGES: Readonly<Record<CredentialServiceErrorCode, string>> = {
   invalid_request: "Invalid credential request.",
-  confirmation_required: "Credential update confirmation is required.",
+  confirmation_required: "Credential deletion confirmation is required.",
   plaintext_confirmation_required: "Plaintext credentials are stored unencrypted; confirmation is required.",
   provider_not_allowed: "Credential provider is not allowed.",
   provider_unavailable: "Credential provider is unavailable.",
@@ -111,6 +111,10 @@ export function createAutoChamberServiceHandlers(bootstrap: AutoChamberServiceBo
         return credentialFailure("invalid_request");
       }
       return credentialResult(await profiles.updateCredentialProfile(body));
+    },
+    async deleteProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
+      if (!allowedKeys(body, ["kind", "id", "provider", "revision", "confirm"])) return credentialFailure("invalid_request");
+      return credentialResult(await profiles.deleteCredentialProfile(body));
     },
   };
 }

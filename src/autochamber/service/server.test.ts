@@ -3,6 +3,7 @@ import { request, type IncomingHttpHeaders, type OutgoingHttpHeaders, type Serve
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { createSdkTransport } from "../ui/sdk-transport";
 import { createAutoChamberServiceServer, MAX_SERVICE_JSON_BYTES, type AutoChamberServiceServerOptions } from "./server";
 
 const TOKEN = "a".repeat(48);
@@ -62,6 +63,9 @@ async function send(
         resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString("utf8") });
       });
     });
+    if (body !== undefined && !req.hasHeader("content-length") && !req.hasHeader("transfer-encoding")) {
+      req.setHeader("content-length", Buffer.byteLength(body));
+    }
     req.setTimeout(2_000, (): void => { req.destroy(new Error("Request timed out")); });
     req.on("error", reject);
     req.end(body);
@@ -107,12 +111,12 @@ describe("AutoChamber service HTTP boundary", () => {
     const read = (): Record<string, unknown> => { calls++; return { ok: true }; };
     const write = (): Record<string, unknown> => { calls++; return { ok: true }; };
     await withServer({
-      getSettings: read, patchSettings: write, listProfiles: read, createProfile: write, patchProfile: write,
+      getSettings: read, patchSettings: write, listProfiles: read, createProfile: write, patchProfile: write, deleteProfile: write,
     }, async (port): Promise<void> => {
       for (const authorization of [undefined, `Bearer ${WRONG_TOKEN}`, TOKEN, `Basic ${TOKEN}`]) {
         for (const [path, method] of [
           ["/health", "GET"], ["/settings", "GET"], ["/settings", "PATCH"],
-          ["/profiles", "GET"], ["/profiles", "POST"], ["/profiles", "PATCH"],
+          ["/profiles", "GET"], ["/profiles", "POST"], ["/profiles", "PATCH"], ["/profiles", "DELETE"],
           ["/unknown", "GET"],
         ]) {
           const headers: OutgoingHttpHeaders = { "content-type": "application/json" };
@@ -148,7 +152,7 @@ describe("AutoChamber service HTTP boundary", () => {
       };
     await withServer({
       getSettings: read("getSettings"), patchSettings: write("patchSettings"),
-      listProfiles: read("listProfiles"), createProfile: write("createProfile"), patchProfile: write("patchProfile"),
+      listProfiles: read("listProfiles"), createProfile: write("createProfile"), patchProfile: write("patchProfile"), deleteProfile: write("deleteProfile"),
     }, async (port): Promise<void> => {
       const health = await send(port, "/health", "GET", AUTH);
       expectSafe(health, 200);
@@ -161,6 +165,7 @@ describe("AutoChamber service HTTP boundary", () => {
         ["/profiles", "GET", "listProfiles", 200],
         ["/profiles", "POST", "createProfile", 201],
         ["/profiles", "PATCH", "patchProfile", 200],
+        ["/profiles", "DELETE", "deleteProfile", 200],
       ] as const) {
         const writing = method !== "GET";
         const result = await send(port, path, method, writing ? { ...AUTH, "content-type": "application/json; charset=utf-8" } : AUTH,
@@ -170,7 +175,56 @@ describe("AutoChamber service HTTP boundary", () => {
         expect(JSON.parse(result.body)).toEqual({ result: name });
         expect(calls.at(-1)).toEqual(writing ? { name, body: payload } : { name });
       }
-      expect(calls).toHaveLength(5);
+      expect(calls).toHaveLength(6);
+    });
+  });
+
+  test("accepts framed DELETE JSON and rejects missing or malformed bodies", async () => {
+    const calls: Record<string, unknown>[] = [];
+    await withServer({ deleteProfile: (body): Record<string, unknown> => {
+      calls.push(body);
+      return { ok: true };
+    } }, async (port): Promise<void> => {
+      const json = { ...AUTH, "content-type": "application/json" };
+      const payload = { id: "DB", note: "é", confirm: true };
+      const body = JSON.stringify(payload);
+      expectSafe(await send(port, "/profiles", "DELETE", json, body), 200);
+      expectSafe(await send(port, "/profiles", "DELETE", { ...json, "transfer-encoding": "chunked" }, body), 200);
+      expectSafe(await send(port, "/profiles", "DELETE", json), 400);
+      expectSafe(await send(port, "/profiles", "DELETE", json, "{"), 400);
+      expectSafe(await send(port, "/profiles", "DELETE", json, JSON.stringify({ value: "x".repeat(MAX_SERVICE_JSON_BYTES) })), 413);
+      expect(calls).toEqual([payload, payload]);
+    });
+  });
+
+  test("SDK deletion reaches the service with its confirmation and revision", async () => {
+    const calls: Record<string, unknown>[] = [];
+    await withServer({
+      listProfiles: (): Record<string, unknown> => ({ ok: true, data: {
+        policy: "text", createDestination: "text", truncated: false,
+        providers: [{ provider: "text", supported: true, readOnly: false, unavailable: false, truncated: false }],
+        profiles: [{ kind: "db", id: "DB", provider: "text", readOnly: false, unavailable: false,
+          revision: "revision", configured: { connection: true, username: false, password: false } }],
+      } }),
+      deleteProfile: (body): Record<string, unknown> => {
+        calls.push(body);
+        return { ok: true, data: { deleted: true } };
+      },
+    }, async (port): Promise<void> => {
+      const transport = createSdkTransport({
+        async serviceRequest(input): Promise<{ status: number; body: string }> {
+          const result = await send(port, input.path, input.method,
+            input.body === undefined ? AUTH : { ...AUTH, "content-type": "application/json" }, input.body);
+          if (result.status === undefined) throw new Error("Missing status");
+          return { status: result.status, body: result.body };
+        },
+      }, null);
+      expect((await transport.readProfiles()).ok).toBe(true);
+      if (!transport.deleteProfile) throw new Error("Delete unavailable");
+      expect((await transport.deleteProfile({
+        kind: "db", id: "DB", provider: "text", revision: "revision", confirmed: true,
+      })).ok).toBe(true);
+      expect(calls).toEqual([{ kind: "db", id: "DB", provider: "text", revision: "revision", confirm: true }]);
     });
   });
 

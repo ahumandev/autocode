@@ -3,7 +3,7 @@ import { types } from "node:util"
 import { loadAutocodeConfigDetails } from "../config"
 import { normalizeCredentialId } from "../credentials/lookup"
 import { createPlaintextCredentialProvider } from "../credentials/plaintext"
-import { createPinnedWindowsPlaintextProvider, PlaintextProfilePreconditionError, writePinnedWindowsPlaintextProfile, writePlaintextProfile } from "../credentials/provision"
+import { createPinnedWindowsPlaintextProvider, deletePinnedWindowsPlaintextProfile, deletePlaintextProfile, PlaintextProfilePreconditionError, writePinnedWindowsPlaintextProfile, writePlaintextProfile } from "../credentials/provision"
 import {
     CredentialError,
     isCredentialProviderPolicy,
@@ -14,7 +14,7 @@ import {
     type CredentialReadResult,
 } from "../credentials/types"
 import { validateCredentialProfile } from "../credentials/validation"
-import { createWindowsProfileProvider, getWindowsProfilePin, getWindowsProfileStamp, writeGuardedWindowsProfile, type WindowsProfilePin } from "../credentials/windows"
+import { createWindowsProfileProvider, deleteGuardedWindowsProfile, getWindowsProfilePin, getWindowsProfileStamp, writeGuardedWindowsProfile, type WindowsProfilePin } from "../credentials/windows"
 import { detectDbAdapter, normalizeConnectionString } from "../utils/db-connection"
 
 export type CredentialServiceProvider = "windows" | "linux" | "text"
@@ -34,6 +34,7 @@ export interface CredentialProfileSummary {
     readOnly: boolean
     unavailable: boolean
     configured: Record<string, boolean>
+    values?: Partial<Record<"host" | "username" | "port" | "keyfile" | "agent" | "connection", string>>
     revision?: string
 }
 
@@ -67,7 +68,7 @@ export interface UpdateCredentialProfileInput {
     id: string
     provider: CredentialServiceProvider
     revision: string
-    confirm: true
+    confirm?: boolean
     fields: Record<string, CredentialFieldEdit>
     confirmPlaintext?: boolean
 }
@@ -90,10 +91,15 @@ export interface CredentialProfileServiceOptions {
     getWindowsStamp?: (result: CredentialReadResult) => string | undefined
     // Injected Windows writers must enforce the pin and raw-stamp precondition at the actual write.
     writeWindows?: (kind: CredentialKind, id: string, fields: Readonly<Record<string, string>>, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>
+    deleteWindows?: (kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>
     // On Windows, plaintext writers must enforce the supplied pin at the actual write.
     writePlaintextAtomic?: (
         kind: CredentialKind, id: string, fields: Readonly<Record<string, string>>,
         expected: CredentialWritePrecondition, expectedSid?: string, pin?: Readonly<WindowsProfilePin>,
+    ) => Promise<void>
+    deletePlaintextAtomic?: (
+        kind: CredentialKind, id: string, expected: CredentialWritePrecondition,
+        expectedSid?: string, pin?: Readonly<WindowsProfilePin>,
     ) => Promise<void>
 }
 
@@ -101,6 +107,7 @@ export interface CredentialProfileService {
     listCredentialProfiles(): Promise<CredentialServiceResult<CredentialProfileList>>
     createCredentialProfile(input: unknown): Promise<CredentialServiceResult<CredentialProfileSummary>>
     updateCredentialProfile(input: unknown): Promise<CredentialServiceResult<CredentialProfileSummary>>
+    deleteCredentialProfile(input: unknown): Promise<CredentialServiceResult<{ deleted: true }>>
 }
 
 const FIELDS: Readonly<Record<CredentialKind, readonly string[]>> = {
@@ -114,7 +121,7 @@ const MAX_CANDIDATES = 128
 const MAX_ID_LENGTH = 256
 const MESSAGES: Readonly<Record<CredentialServiceErrorCode, string>> = {
     invalid_request: "Invalid credential request.",
-    confirmation_required: "Credential update confirmation is required.",
+    confirmation_required: "Credential deletion confirmation is required.",
     plaintext_confirmation_required: "Plaintext credentials are stored unencrypted; confirmation is required.",
     provider_not_allowed: "Credential provider is not allowed.",
     provider_unavailable: "Credential provider is unavailable.",
@@ -179,8 +186,7 @@ function parseRequest(input: unknown, update: boolean): Request {
     if (provider !== "windows" && provider !== "linux" && provider !== "text") fail("invalid_request")
     if (source.confirmPlaintext !== undefined && typeof source.confirmPlaintext !== "boolean") fail("invalid_request")
     if (source.expectedPolicy !== undefined && !isCredentialProviderPolicy(source.expectedPolicy)) fail("invalid_request")
-    if (update && (source.confirm === undefined || source.confirm === false)) fail("confirmation_required")
-    if (update && source.confirm !== true) fail("invalid_request")
+    if (update && source.confirm !== undefined && typeof source.confirm !== "boolean") fail("invalid_request")
     if (update && (typeof source.revision !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(source.revision))) fail("invalid_request")
     const rawFields = object(source.fields, FIELDS[kind])
     const fields: Record<string, string | CredentialFieldEdit> = Object.create(null)
@@ -233,8 +239,8 @@ function usableProfile(kind: CredentialKind, fields: Record<string, string>): bo
                 : fields.username !== undefined && fields.password !== undefined
         }
         if (kind === "ssh") {
-            if (fields.port !== undefined && (!/^\d+$/.test(fields.port.trim())
-                || Number(fields.port.trim()) < 1 || Number(fields.port.trim()) > 65535)) return false
+            if (fields.port !== undefined && (!/^[0-9]+$/.test(fields.port)
+                || Number(fields.port) < 1 || Number(fields.port) > 65535)) return false
             return Boolean(fields.password || fields.agent || fields.keyfile) && (!fields.keypass || Boolean(fields.keyfile))
         }
         detectDbAdapter(normalizeConnectionString(fields.connection.trim()))
@@ -434,6 +440,15 @@ export function createCredentialProfileService(options: CredentialProfileService
         for (const field of FIELDS[kind]) configured[field] = typeof fields[field] === "string" && fields[field].trim().length > 0
         const readOnly = !writable(provider)
         const result: CredentialProfileSummary = { kind, id, provider, readOnly, unavailable, configured }
+        if (kind === "ssh" || kind === "db") {
+            const values: NonNullable<CredentialProfileSummary["values"]> = {}
+            const visible = kind === "ssh" ? ["host", "username", "port", "keyfile", "agent"] as const
+                : ["connection", "username"] as const
+            for (const field of visible) {
+                if (fields[field] !== undefined) values[field] = fields[field]
+            }
+            result.values = values
+        }
         if (!readOnly && !unavailable && usableProfile(kind, fields)) result.revision = revision(snapshotValue, provider, kind, id, fields)
         return result
     }
@@ -592,6 +607,71 @@ export function createCredentialProfileService(options: CredentialProfileService
         return summary(verified, request.provider, request.kind, request.id, saved, false)
     }
 
+    async function remove(input: unknown): Promise<{ deleted: true }> {
+        let request: Request
+        try {
+            const source = object(input, ["kind", "id", "provider", "revision", "confirm"])
+            if (source.confirm === undefined || source.confirm === false) fail("confirmation_required")
+            if (source.confirm !== true) fail("invalid_request")
+            request = parseRequest({ ...source, fields: {} }, true)
+        } catch (error: unknown) {
+            if (error instanceof ServiceFailure) throw error
+            return fail("invalid_request")
+        }
+        if (request.provider === "linux") fail("provider_not_allowed")
+        const current = await snapshot()
+        if (!writable(request.provider)) fail("provider_unavailable")
+        const previous = await target(current, request, true)
+        if (previous === undefined || !sameRevision(request.revision ?? "", revision(current, request.provider, request.kind, request.id, previous))) {
+            fail("stale_revision")
+        }
+        const rechecked = await snapshot()
+        if (rechecked.policy !== current.policy || rechecked.sid !== current.sid
+            || rechecked.pin?.authenticationId !== current.pin?.authenticationId) fail("stale_revision")
+        const latest = await target(rechecked, request, true)
+        if (latest === undefined || !sameRevision(
+            revision(current, request.provider, request.kind, request.id, previous),
+            revision(rechecked, request.provider, request.kind, request.id, latest),
+        )) fail("stale_revision")
+        try {
+            if (request.provider === "windows") {
+                const key = `${request.kind}/${request.id}`
+                const stamp = current.inventories.windows.stamps.get(key)
+                const finalStamp = rechecked.inventories.windows.stamps.get(key)
+                if (stamp === undefined || finalStamp === undefined || rechecked.pin === undefined) fail("provider_unavailable")
+                if (!sameRevision(stamp, finalStamp)) fail("stale_revision")
+                if (options.deleteWindows !== undefined) await options.deleteWindows(request.kind, request.id, rechecked.pin, stamp)
+                else {
+                    if (options.createProvider !== undefined) fail("provider_unavailable")
+                    await deleteGuardedWindowsProfile(request.kind, request.id, rechecked.pin, stamp)
+                }
+            } else {
+                const expected: CredentialWritePrecondition = { status: "found", profile: latest }
+                if (options.deletePlaintextAtomic !== undefined) {
+                    await options.deletePlaintextAtomic(request.kind, request.id, expected, rechecked.sid, rechecked.pin)
+                } else if (platform === "win32") {
+                    const provider = rechecked.inventories.text.provider
+                    if (options.createProvider !== undefined || provider === undefined || rechecked.pin === undefined) fail("provider_unavailable")
+                    await deletePinnedWindowsPlaintextProfile(provider, request.kind, request.id,
+                        { kind: request.kind, id: request.id, ...expected }, rechecked.pin)
+                } else {
+                    if (options.createProvider !== undefined) fail("provider_unavailable")
+                    await deletePlaintextProfile(request.kind, request.id, { expectedSid: rechecked.sid },
+                        { kind: request.kind, id: request.id, ...expected })
+                }
+            }
+        } catch (error: unknown) {
+            if (error instanceof ServiceFailure) throw error
+            if (error instanceof PlaintextProfilePreconditionError) return fail(error.reason === "drift" ? "profile_drift" : "stale_revision")
+            return fail("write_failed")
+        }
+        const verified = await snapshot()
+        if (verified.policy !== rechecked.policy || verified.sid !== rechecked.sid
+            || verified.pin?.authenticationId !== rechecked.pin?.authenticationId
+            || await read(verified, request.provider, request.kind, request.id) !== undefined) fail("profile_drift")
+        return { deleted: true }
+    }
+
     function enqueue(input: unknown, update: boolean): Promise<CredentialServiceResult<CredentialProfileSummary>> {
         const operation = mutationGate.then(async (): Promise<CredentialServiceResult<CredentialProfileSummary>> => {
             try {
@@ -617,6 +697,17 @@ export function createCredentialProfileService(options: CredentialProfileService
         },
         updateCredentialProfile(input: unknown): Promise<CredentialServiceResult<CredentialProfileSummary>> {
             return enqueue(input, true)
+        },
+        deleteCredentialProfile(input: unknown): Promise<CredentialServiceResult<{ deleted: true }>> {
+            const operation = mutationGate.then(async (): Promise<CredentialServiceResult<{ deleted: true }>> => {
+                try {
+                    return { ok: true, data: await remove(input) }
+                } catch (error: unknown) {
+                    return failure(error, "provider_unavailable")
+                }
+            })
+            mutationGate = operation.then((): void => {}, (): void => {})
+            return operation
         },
     }
 }

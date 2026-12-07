@@ -3,7 +3,7 @@ import type { SettingsEffectiveValue, SettingsOrigin, SettingsPatch, SettingsSco
 import type { CredentialProfileList, CredentialServiceProvider } from "../credentials.js"
 import { isMappingName, MODEL_TIERS, PROFILE_FIELDS, PROVIDER_POLICIES } from "./transport.js"
 import type {
-    AutoChamberTransport, DirectoryEntry, DirectoryListing, ModelTier, ProfileKind, ProfileSummary, ProfileWrite,
+    AutoChamberTransport, DirectoryEntry, DirectoryListing, ModelTier, ProfileDelete, ProfileKind, ProfileSummary, ProfileWrite,
     ProfilesSnapshot, ProviderPolicy, ProviderTiersView, ResolvedProvider, ScopeSettings, ScopeView, SettingWrite,
     SettingsSnapshot, TierField, TierViews, UiIssueCode, UiResult, ValueView,
 } from "./transport.js"
@@ -304,15 +304,29 @@ function profileSnapshot(data: unknown): ProfilesSnapshot | undefined {
                 authorization: configured.authorization === true, username: configured.username === true, password: configured.password === true,
             } })
         } else if (row.kind === "ssh") {
+            if (row.values !== undefined && !object(row.values)) return undefined
+            const values: Partial<Record<"host" | "username" | "port" | "keyfile" | "agent", string>> = {}
+            for (const field of ["host", "username", "port", "keyfile", "agent"] as const) {
+                const value = row.values?.[field]
+                if (value !== undefined && typeof value !== "string") return undefined
+                if (value !== undefined) values[field] = value
+            }
             profiles.push({ ...summary, kind: "ssh", fields: {
                 host: configured.host === true, username: configured.username === true, port: configured.port === true,
                 keyfile: configured.keyfile === true, agent: configured.agent === true, password: configured.password === true,
                 keypass: configured.keypass === true,
-            } })
+            }, values })
         } else {
+            if (row.values !== undefined && !object(row.values)) return undefined
+            const values: Partial<Record<"connection" | "username", string>> = {}
+            for (const field of ["connection", "username"] as const) {
+                const value = row.values?.[field]
+                if (value !== undefined && typeof value !== "string") return undefined
+                if (value !== undefined) values[field] = value
+            }
             profiles.push({ ...summary, kind: "db", fields: {
                 connection: configured.connection === true, username: configured.username === true, password: configured.password === true,
-            } })
+            }, values })
         }
     }
     const createDestination = list.createDestination === undefined ? undefined : provider(list.createDestination)
@@ -458,7 +472,7 @@ export function createSdkTransport(
         },
         async writeProfile(input: ProfileWrite): Promise<UiResult<void>> {
             if (!active()) return failure("unavailable")
-            if (!profiles || input.confirmed !== true || !profiles.providers.has(input.provider)
+            if (!profiles || !profiles.providers.has(input.provider)
                 || (input.provider === "text" && input.plaintextConsent !== true)) return failure("writer-unavailable")
             if (input.mode === "create" && (!profiles.policy || input.expectedPolicy !== profiles.policy
                 || input.provider !== profiles.createDestination)) return failure("conflict")
@@ -475,12 +489,25 @@ export function createSdkTransport(
             profiles = undefined
             const result = await request(host, { method: input.mode === "create" ? "POST" : "PATCH", path: "/profiles", body: JSON.stringify({
                 kind: input.kind, id: input.id, provider: serviceProvider(input.provider), fields,
-                ...(input.mode === "update" ? { revision: input.revision, confirm: true } : {}),
+                ...(input.mode === "update" ? { revision: input.revision } : {}),
                 ...(input.mode === "create" ? { expectedPolicy: input.expectedPolicy } : {}),
                 ...(input.provider === "text" ? { confirmPlaintext: true } : {}),
             }) })
             if (!result.ok) return result
             return object(result.value) && result.value.ok === true && object(result.value.data)
+                ? { ok: true, value: undefined } : failure("invalid")
+        },
+        async deleteProfile(input: ProfileDelete): Promise<UiResult<void>> {
+            if (!active()) return failure("unavailable")
+            if (!profiles || input.confirmed !== true || !profiles.providers.has(input.provider)
+                || !profiles.rows.some((row): boolean => row.kind === input.kind && row.id === input.id
+                    && row.provider === input.provider && row.writable && !!input.revision && row.revision === input.revision)) return failure("conflict")
+            profiles = undefined
+            const result = await request(host, { method: "DELETE", path: "/profiles", body: JSON.stringify({
+                kind: input.kind, id: input.id, provider: serviceProvider(input.provider), revision: input.revision, confirm: true,
+            }) })
+            if (!result.ok) return result
+            return object(result.value) && result.value.ok === true && object(result.value.data) && result.value.data.deleted === true
                 ? { ok: true, value: undefined } : failure("invalid")
         },
     }

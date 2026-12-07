@@ -9,7 +9,6 @@ ${cavemanEnglish}
 
 - ❌ NEVER write Verbose English.
 - ✅ Speak Caveman English.
-- **ALWAYS** keep exact: SQL, errors, quotes, links, code, technical terms, values.
 
 Response Rules:
 - ✅ Summarize last successful action with 1 sentence.

@@ -111,8 +111,7 @@ test("default Windows plaintext service uses pinned synthetic snapshots and guar
         raw = Buffer.from(" \\n" + raw.toString("utf8"))
         const firstHash = hash(raw)
         const update = { kind: "rest", id: "api", provider: "text", revision: created.data.revision,
-            confirm: true, confirmPlaintext: true, fields: { authorization: { op: "set", value: "synthetic-rotated" } } }
-        expect((await handlers.patchProfile({ ...update, confirm: false })).body.error.code).toBe("confirmation_required")
+            confirmPlaintext: true, fields: { authorization: { op: "set", value: "synthetic-rotated" } } }
         expect((await handlers.patchProfile({ ...update, confirmPlaintext: false })).body.error.code).toBe("plaintext_confirmation_required")
         const updated = await handlers.patchProfile(update)
         expect(updated.ok).toBe(true)

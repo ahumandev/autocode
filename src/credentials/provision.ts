@@ -478,6 +478,20 @@ export async function writePinnedWindowsPlaintextProfile(
     provider: CredentialProvider, kind: CredentialKind, id: string, profile: unknown,
     guard: PlaintextProfileWriteGuard, pin: Readonly<WindowsProfilePin>,
 ): Promise<void> {
+    return mutatePinnedWindowsPlaintextProfile(provider, kind, id, profile, guard, pin, false)
+}
+
+export async function deletePinnedWindowsPlaintextProfile(
+    provider: CredentialProvider, kind: CredentialKind, id: string,
+    guard: PlaintextProfileWriteGuard, pin: Readonly<WindowsProfilePin>,
+): Promise<void> {
+    return mutatePinnedWindowsPlaintextProfile(provider, kind, id, undefined, guard, pin, true)
+}
+
+async function mutatePinnedWindowsPlaintextProfile(
+    provider: CredentialProvider, kind: CredentialKind, id: string, profile: unknown,
+    guard: PlaintextProfileWriteGuard, pin: Readonly<WindowsProfilePin>, remove: boolean,
+): Promise<void> {
     const snapshot = windowsPlaintextSnapshots.get(provider)
     if (snapshot === undefined || snapshot.pin.sid !== pin.sid || snapshot.pin.authenticationId !== pin.authenticationId) {
         throw new CredentialError("denied")
@@ -485,12 +499,14 @@ export async function writePinnedWindowsPlaintextProfile(
     const normalizedId = normalizeProfileId(kind, id)
     const prepared = preparePlaintextGuard(kind, normalizedId, guard)
     if (prepared === undefined) throw new CredentialError("invalid")
-    const validation = validateCredentialProfile(kind, profile)
-    if (validation.status !== "found") throw new CredentialError("incomplete")
+    const validation = remove ? undefined : validateCredentialProfile(kind, profile)
+    if (!remove && validation?.status !== "found") throw new CredentialError("incomplete")
+    if (remove && prepared.status !== "found") throw new CredentialError("invalid")
     const store = parsePlaintextCredentialStore(serializePlaintextCredentialStore(snapshot.store))
     const profiles: Record<string, unknown> = store.profiles[kind] ?? Object.create(null)
     checkPlaintextGuard(kind, normalizedId, profiles, prepared)
-    profiles[normalizedId] = validation.profile
+    if (remove) delete profiles[normalizedId]
+    else if (validation?.status === "found") profiles[normalizedId] = validation.profile
     Object.defineProperty(store.profiles, kind, { value: profiles, enumerable: true, writable: true, configurable: true })
     const bytes = Buffer.from(serializePlaintextCredentialStore(store), "utf8")
     try {
@@ -526,14 +542,29 @@ export async function writePlaintextProfile<K extends CredentialKind>(
     options?: PlaintextCredentialOptions,
     guard?: PlaintextProfileWriteGuard,
 ): Promise<void> {
+    return mutatePlaintextProfile(kind, id, profile, options, guard, false)
+}
+
+export async function deletePlaintextProfile(
+    kind: CredentialKind, id: string, options: PlaintextCredentialOptions,
+    guard: PlaintextProfileWriteGuard,
+): Promise<void> {
+    return mutatePlaintextProfile(kind, id, undefined, options, guard, true)
+}
+
+async function mutatePlaintextProfile(
+    kind: CredentialKind, id: string, profile: unknown, options: PlaintextCredentialOptions | undefined,
+    guard: PlaintextProfileWriteGuard | undefined, remove: boolean,
+): Promise<void> {
     try {
         const normalizedId = normalizeProfileId(kind, id)
-        const validation = validateCredentialProfile(kind, profile)
-        if (validation.status === "incomplete") {
+        const validation = remove ? undefined : validateCredentialProfile(kind, profile)
+        if (!remove && validation?.status !== "found") {
             throw new CredentialError("incomplete")
         }
         const settings = copyProvisionOptions(options)
         const precondition = preparePlaintextGuard(kind, normalizedId, guard)
+        if (remove && precondition?.status !== "found") throw new CredentialError("invalid")
         const storePath = await resolvePlaintextCredentialStorePath(settings)
         const parent = path.dirname(storePath)
         const pinnedOptions: PlaintextCredentialOptions = {
@@ -574,7 +605,8 @@ export async function writePlaintextProfile<K extends CredentialKind>(
                     : result.store
                 const profiles: Record<string, unknown> = store.profiles[kind] ?? Object.create(null)
                 if (precondition !== undefined) checkPlaintextGuard(kind, normalizedId, profiles, precondition)
-                profiles[normalizedId] = validation.profile
+                if (remove) delete profiles[normalizedId]
+                else if (validation?.status === "found") profiles[normalizedId] = validation.profile
                 Object.defineProperty(store.profiles, kind, {
                     value: profiles,
                     enumerable: true,

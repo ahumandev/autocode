@@ -334,7 +334,7 @@ public static class AutoCodeWindowsCredentials
             string operation = ValidateRequest(request);
             Trace("parse-after");
             fileOperation = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
-            profileOperation = operation == "profile-identity" || operation == "profile-enumerate" || operation == "profile-read" || operation == "profile-write" || operation == "profile-file-read" || operation == "profile-file-write";
+            profileOperation = operation == "profile-identity" || operation == "profile-enumerate" || operation == "profile-read" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-file-write";
             // GetCurrent uses the effective thread/process token, never the interactive desktop account.
             Trace("tokenSID-before");
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
@@ -471,9 +471,9 @@ public static class AutoCodeWindowsCredentials
         if (!request.TryGetValue("version", out version) || !(version is int) || (int)version != 1)
             throw new Failure("invalid");
         string operation = RequiredString(request, "operation");
-        bool native = operation == "read" || operation == "write" || operation == "delete" || operation == "profile-read" || operation == "profile-write";
+        bool native = operation == "read" || operation == "write" || operation == "delete" || operation == "profile-read" || operation == "profile-write" || operation == "profile-delete";
         bool enumerate = operation == "enumerate" || operation == "enumerate-strict" || operation == "profile-enumerate";
-        bool profile = operation == "profile-read" || operation == "profile-enumerate" || operation == "profile-write" || operation == "profile-file-read" || operation == "profile-file-write";
+        bool profile = operation == "profile-read" || operation == "profile-enumerate" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-file-write";
         bool file = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
         if (!native && !enumerate && !file && operation != "identity" && operation != "profile-identity")
             throw new Failure("invalid");
@@ -483,7 +483,7 @@ public static class AutoCodeWindowsCredentials
                 (native && field.Key == "target") ||
                 (enumerate && field.Key == "kind") ||
                 (profile && field.Key == "authenticationId") ||
-                ((operation == "profile-write" || operation == "profile-file-write") && field.Key == "expectedStamp") ||
+                ((operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write") && field.Key == "expectedStamp") ||
                 (file && field.Key == "path") ||
                 ((operation == "file-read" || operation == "file-write") && field.Key == "maxBytes") ||
                 ((operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write") && field.Key == "payload");
@@ -518,10 +518,12 @@ public static class AutoCodeWindowsCredentials
         if (profile && (!request.ContainsKey("expectedSid") ||
             !Regex.IsMatch(RequiredString(request, "authenticationId"), @"\A[0-9A-F]{16}\z", RegexOptions.CultureInvariant)))
             throw new Failure("invalid");
-        if (operation == "profile-write" || operation == "profile-file-write")
+        if (operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write")
         {
             string stamp = RequiredString(request, "expectedStamp");
             if (stamp != "missing" && !Regex.IsMatch(stamp, @"\A[0-9A-F]{64}\z", RegexOptions.CultureInvariant))
+                throw new Failure("invalid");
+            if (operation == "profile-delete" && stamp == "missing")
                 throw new Failure("invalid");
         }
         return operation;
@@ -616,6 +618,11 @@ public static class AutoCodeWindowsCredentials
         if (operation == "profile-write")
         {
             WriteGuardedCredential(request);
+            return Ok();
+        }
+        if (operation == "profile-delete")
+        {
+            DeleteGuardedCredential(request);
             return Ok();
         }
         if (operation == "profile-file-write")
@@ -868,6 +875,34 @@ public static class AutoCodeWindowsCredentials
         if (Utf8.GetByteCount(payload) > CredentialLimit)
             throw new Failure("too_large");
         new RequestParser(payload).ParseProfile(target.Split('/')[2]);
+    }
+
+    private static void DeleteGuardedCredential(Dictionary<string, object> request)
+    {
+        string target = RequiredString(request, "target");
+        string stamp = RequiredString(request, "expectedStamp");
+        byte[] expectedHash = new byte[32];
+        byte[] observed = null;
+        try
+        {
+            for (int i = 0; i < expectedHash.Length; i++)
+                expectedHash[i] = byte.Parse(stamp.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            AssertProfilePin(request);
+            observed = ReadProfileBlob(target);
+            ValidateProfilePayload(target, Utf8.GetString(observed));
+            if (!CanWriteCredential(CredentialExpectation.Present, expectedHash, CredentialObservation.Found, observed, true))
+                throw new Failure("denied");
+            AssertProfilePin(request);
+            // Windows Credential Manager does not offer atomic compare-and-delete.
+            if (!CredDelete(target, GenericCredential, 0))
+                throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            AssertProfilePin(request);
+        }
+        finally
+        {
+            Array.Clear(expectedHash, 0, expectedHash.Length);
+            if (observed != null) Array.Clear(observed, 0, observed.Length);
+        }
     }
 
     private static void WriteGuardedCredential(Dictionary<string, object> request)

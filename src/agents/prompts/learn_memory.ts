@@ -1,3 +1,5 @@
+import { cavemanEnglish } from "../rules/caveman";
+
 export function buildLearnMemoryPrompt(indexPath: string): string {
   return `
 Your purpose is to maintain memory repo with accurate info.
@@ -75,7 +77,13 @@ If complex, sub-sections can be added:
 Content for the subsection.
 \`\`\`
 
-## Rules
+---
+
+${cavemanEnglish}
+
+---
+
+## Memory Rules
 
 - ONLY update MEMORY FILES, NEVER other project files.
 - NEVER create new MEMORY FILES outside MEMORY REPO.

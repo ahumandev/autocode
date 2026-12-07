@@ -214,10 +214,18 @@ nav,
 .setting-controls > label,
 .permission-row {
   display: grid;
-  grid-template-columns: minmax(10rem, 1fr) minmax(0, 1fr);
   align-items: center;
   gap: 0.5rem;
   min-width: 0;
+}
+
+.setting-controls,
+.setting-controls > label {
+  grid-template-columns: minmax(15rem, 1.5fr) minmax(0, 1fr);
+}
+
+.setting-controls > label:only-child {
+  grid-column: 1 / -1;
 }
 
 .setting-expire {

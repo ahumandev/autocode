@@ -24,5 +24,6 @@ Caveman English Rules:
     - [Actor] [Action] [Object] - like "User clicks button"
     - [Topic] [Fact] - like "Button disabled"
 
-NEVER shorten: warnings, confirmations, clarification replies, code comments
+Exception: 
+- NEVER change: SQL, errors, quotes, links, code, technical terms, values, warnings, confirmations, clarification replies, code comments
 `

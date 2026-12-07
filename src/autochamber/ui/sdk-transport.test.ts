@@ -584,6 +584,38 @@ describe("credential transport", () => {
         expect(JSON.stringify(result.value)).not.toContain("synthetic-hidden")
     })
 
+    test("maps only allowed SSH and DB values and discards password fields", async () => {
+        const data = structuredClone(listing)
+        Object.assign(data.data.profiles[1], {
+            values: { host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
+                password: "ssh-password-canary", keypass: "ssh-keypass-canary" },
+        })
+        Object.assign(data.data.profiles[2], {
+            values: { connection: "postgres://localhost/db", username: "db-user", password: "db-password-canary" },
+        })
+        const transport = createSdkTransport({
+            serviceRequest: async () => ({ status: 200, body: JSON.stringify(data) }),
+        }, null)
+        const result = await transport.readProfiles()
+        if (!result.ok) throw new Error("Listing unavailable")
+        expect(result.value.profiles[1].values).toEqual({
+            host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
+        })
+        expect(result.value.profiles[2].values).toEqual({ connection: "postgres://localhost/db", username: "db-user" })
+        for (const secret of ["ssh-password-canary", "ssh-keypass-canary", "db-password-canary"]) {
+            expect(JSON.stringify(result.value)).not.toContain(secret)
+        }
+    })
+
+    test("rejects malformed DB display values", async () => {
+        const data = structuredClone(listing)
+        Object.assign(data.data.profiles[2], { values: { connection: 42 } })
+        const transport = createSdkTransport({
+            serviceRequest: async () => ({ status: 200, body: JSON.stringify(data) }),
+        }, null)
+        expect((await transport.readProfiles()).ok).toBe(false)
+    })
+
     test.each(["windows", "linux", "text"] as const)(
         "rejects missing or invalid support metadata for %s", async (name) => {
             for (const supported of [undefined, null, "true", 1]) {
@@ -676,7 +708,7 @@ describe("credential transport", () => {
             },
         }, null)
         await transport.readProfiles()
-        const create = { kind: "ssh", id: "my-server", mode: "create", provider: "text", expectedPolicy: "auto", confirmed: true,
+        const create = { kind: "ssh", id: "my-server", mode: "create", provider: "text", expectedPolicy: "auto",
             plaintextConsent: false, fields: { host: { op: "set", value: "synthetic-host" }, agent: { op: "set", value: "synthetic-agent" } } } as const
         expect((await transport.writeProfile(create)).ok).toBe(false)
         expect(requests).toHaveLength(1)
@@ -689,14 +721,36 @@ describe("credential transport", () => {
             fields: { host: "synthetic-host", agent: "synthetic-agent" },
         })
         await transport.readProfiles()
-        const update = { kind: "rest", id: "API", mode: "update", provider: "windows", confirmed: true,
+        const update = { kind: "rest", id: "API", mode: "update", provider: "windows",
             plaintextConsent: false, revision: "revision", fields: {
                 authorization: { op: "clear" }, username: { op: "set", value: "synthetic-user" }, password: { op: "keep" },
             } } as const
         expect((await transport.writeProfile({ ...update, revision: "stale" })).ok).toBe(false)
         expect((await transport.writeProfile(update)).ok).toBe(true)
         expect(JSON.parse(String(requests[3].body))).toEqual({
-            kind: "rest", id: "API", provider: "windows", revision: "revision", confirm: true, fields: update.fields,
+            kind: "rest", id: "API", provider: "windows", revision: "revision", fields: update.fields,
         })
+    })
+
+    test("deletes only a confirmed, current profile and invalidates its capability", async () => {
+        const requests: GuestRequest[] = []
+        const transport = createSdkTransport({
+            serviceRequest: async (request: GuestRequest) => {
+                requests.push(request)
+                return request.method === "GET" ? { status: 200, body: JSON.stringify(listing) }
+                    : { status: 200, body: JSON.stringify({ ok: true, data: { deleted: true } }) }
+            },
+        }, null)
+        await transport.readProfiles()
+        const input = { kind: "db", id: "DB", provider: "text", revision: "db-revision", confirmed: true } as const
+        if (!transport.deleteProfile) throw new Error("Delete unavailable")
+        expect((await transport.deleteProfile({ ...input, revision: "stale" })).ok).toBe(false)
+        expect((await transport.deleteProfile(input)).ok).toBe(true)
+        expect(requests[1].method).toBe("DELETE")
+        expect(JSON.parse(String(requests[1].body))).toEqual({
+            kind: "db", id: "DB", provider: "text", revision: "db-revision", confirm: true,
+        })
+        expect((await transport.deleteProfile(input)).ok).toBe(false)
+        expect(requests).toHaveLength(2)
     })
 })

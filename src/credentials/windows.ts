@@ -177,6 +177,17 @@ export async function deleteWindowsProfile(
     return true
 }
 
+export async function deleteGuardedWindowsProfile(
+    kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expectedStamp: string,
+): Promise<void> {
+    if (/^[0-9A-F]{64}$/.exec(expectedStamp)?.[0] !== expectedStamp) throw new CredentialError("invalid")
+    const response = await runWindowsCredentialOperation({
+        operation: "profile-delete", target: buildWindowsCredentialTarget(kind, id),
+        authenticationId: pin.authenticationId, expectedStamp,
+    }, { expectedSid: pin.sid })
+    requireSuccessfulResponse(response)
+}
+
 export async function getWindowsCredentialIdentity(
     options?: WindowsCredentialProcessOptions,
 ): Promise<WindowsCredentialIdentity> {

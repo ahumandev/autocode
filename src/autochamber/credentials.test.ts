@@ -38,7 +38,6 @@ function fixtureStamp(fields: unknown): string {
 function success<T>(result: CredentialServiceResult<T>): T {
     if (!result.ok) throw new Error(`Unexpected service error: ${result.error.code}`)
     expect(JSON.stringify(result)).not.toContain(SECRET)
-    expect(JSON.stringify(result)).not.toContain(USER)
     return result.data
 }
 
@@ -92,6 +91,16 @@ function fixture(
             writes.push({ provider: "text", kind, id, fields: { ...fields }, expected, sid: expectedSid, pin })
             stores.text.set(`${kind}/${id}`, { ...fields })
         },
+        deletePlaintextAtomic: async (kind, id, expected): Promise<void> => {
+            const current = stores.text.get(`${kind}/${id}`)
+            if (expected.status !== "found" || JSON.stringify(current) !== JSON.stringify(expected.profile)) throw new Error("changed")
+            stores.text.delete(`${kind}/${id}`)
+        },
+        deleteWindows: async (kind, id, _pin, expectedStamp): Promise<void> => {
+            const current = stores.windows.get(`${kind}/${id}`)
+            if (current === undefined || fixtureStamp(current) !== expectedStamp) throw new Error("changed")
+            stores.windows.delete(`${kind}/${id}`)
+        },
         writeWindows: async (kind, id, fields, pin, expectedStamp): Promise<void> => {
             const current = stores.windows.get(`${kind}/${id}`)
             if (expectedStamp !== (current === undefined ? "missing" : fixtureStamp(current))) throw new Error("stamp mismatch")
@@ -121,11 +130,95 @@ async function create(f: ReturnType<typeof fixture>, kind: CredentialKind, id: s
 function updateInput(summary: CredentialProfileSummary, fields: Record<string, unknown>) {
     return {
         kind: summary.kind, id: summary.id, provider: summary.provider, revision: summary.revision,
-        confirm: true, confirmPlaintext: true, fields,
+        confirmPlaintext: true, fields,
     }
 }
 
 describe("AutoChamber credential profiles", (): void => {
+    test.each([
+        { kind: "db" as const, fields: { connection: "postgres://localhost/example" } as Fields, field: "connection", value: "postgres://localhost/updated" },
+        { kind: "ssh" as const, fields: { host: "example.test", password: SECRET } as Fields, field: "host", value: "updated.test" },
+        { kind: "rest" as const, fields: { authorization: SECRET } as Fields, field: "authorization", value: "updated" },
+    ])("creates and updates $kind without write confirmation", async ({ kind, fields, field, value }): Promise<void> => {
+        const f = fixture()
+        const created = await create(f, kind, "profile", fields)
+        const updated = success(await f.service.updateCredentialProfile({
+            kind, id: created.id, provider: "text", revision: created.revision, confirmPlaintext: true,
+            fields: { [field]: { op: "set", value } },
+        }))
+        expect(updated.revision).not.toBe(created.revision)
+        expect(f.stores.text.get(`${kind}/PROFILE`)?.[field]).toBe(value)
+    })
+
+    test.each([
+        { kind: "db" as const, fields: { connection: "postgres://localhost/example" } as Fields },
+        { kind: "ssh" as const, fields: { host: "example.test", password: SECRET } as Fields },
+        { kind: "rest" as const, fields: { authorization: SECRET } as Fields },
+    ])("deletes only confirmed, current $kind profile", async ({ kind, fields }): Promise<void> => {
+        const f = fixture()
+        const selected = await create(f, kind, "selected", fields)
+        await create(f, kind, "other", fields)
+        const otherKind = kind === "rest" ? "db" : "rest"
+        const otherFields: Fields = otherKind === "db" ? { connection: "postgres://localhost/example" } : { authorization: SECRET }
+        await create(f, otherKind, "selected", otherFields)
+        const request = { kind, id: selected.id, provider: selected.provider, revision: selected.revision, confirm: true }
+        expectFailure(await f.service.deleteCredentialProfile({ ...request, confirm: false }), "confirmation_required")
+        expectFailure(await f.service.deleteCredentialProfile({ ...request, revision: "x".repeat(43) }), "stale_revision")
+        expect(f.stores.text.has(`${kind}/SELECTED`)).toBe(true)
+        expect(success(await f.service.deleteCredentialProfile(request))).toEqual({ deleted: true })
+        expect(f.stores.text.has(`${kind}/SELECTED`)).toBe(false)
+        expect(f.stores.text.has(`${kind}/OTHER`)).toBe(true)
+        expect(f.stores.text.has(`${otherKind}/SELECTED`)).toBe(true)
+    })
+
+    test("deletes only the pinned Windows profile", async (): Promise<void> => {
+        const f = fixture("win32", "windows")
+        f.stores.windows.set("db/SELECTED", { connection: "postgres://localhost/selected" })
+        f.stores.windows.set("db/OTHER", { connection: "postgres://localhost/other" })
+        const selected = success(await f.service.listCredentialProfiles()).profiles.find((row): boolean => row.id === "SELECTED")
+        if (!selected) throw new Error("Profile unavailable")
+        success(await f.service.deleteCredentialProfile({
+            kind: "db", id: selected.id, provider: "windows", revision: selected.revision, confirm: true,
+        }))
+        expect(f.stores.windows.has("db/SELECTED")).toBe(false)
+        expect(f.stores.windows.has("db/OTHER")).toBe(true)
+    })
+
+    test("lists SSH and DB non-secret values from Windows credentials", async (): Promise<void> => {
+        const f = fixture("win32", "windows")
+        f.stores.windows.set("ssh/SERVER", {
+            host: "server.example.test", username: USER, port: "2222", keyfile: "/keys/id",
+            agent: "agent-socket", password: SECRET, keypass: `${SECRET}-passphrase`,
+        })
+        f.stores.windows.set("db/DATABASE", { connection: "postgres://private/database", username: "private-db-user", password: SECRET })
+        f.stores.windows.set("rest/API", { authorization: SECRET })
+        const listing = success(await f.service.listCredentialProfiles())
+        const ssh = listing.profiles.find((profile): boolean => profile.kind === "ssh")
+        expect(ssh?.values).toEqual({
+            host: "server.example.test", username: USER, port: "2222", keyfile: "/keys/id", agent: "agent-socket",
+        })
+        expect(listing.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({
+            connection: "postgres://private/database", username: "private-db-user",
+        })
+        expect(listing.profiles.find((profile): boolean => profile.kind === "rest")?.values).toBeUndefined()
+        expect(JSON.stringify(listing)).not.toContain(SECRET)
+    })
+
+    test("rejects non-numeric and out-of-range SSH ports on create and update", async (): Promise<void> => {
+        const f = fixture()
+        const created = await create(f, "ssh", "server", { host: "server.example.test", password: SECRET, port: "22" })
+        for (const port of ["0", "65536", "2e2", "22.5", "-1", " 22", "22 ", "abc"]) {
+            expectFailure(await f.service.createCredentialProfile({
+                kind: "ssh", id: "other", provider: "text", confirmPlaintext: true,
+                fields: { host: "server.example.test", password: SECRET, port },
+            }), "invalid_request")
+            expectFailure(await f.service.updateCredentialProfile(updateInput(created, { port: { op: "set", value: port } })), "invalid_request")
+        }
+        expect(f.stores.text.get("ssh/SERVER")?.port).toBe("22")
+        success(await f.service.updateCredentialProfile(updateInput(created, { port: { op: "set", value: "65535" } })))
+        expect(f.stores.text.get("ssh/SERVER")?.port).toBe("65535")
+    })
+
     test("reports a canonical create destination using policy and writable inventory", async (): Promise<void> => {
         expect(success(await fixture("win32", "auto").service.listCredentialProfiles()).createDestination).toBe("windows")
         expect(success(await fixture("linux", "auto").service.listCredentialProfiles()).createDestination).toBe("text")
@@ -241,9 +334,14 @@ describe("AutoChamber credential profiles", (): void => {
         expect(list.profiles).toHaveLength(3)
         for (const surface of [results, list]) {
             const text = JSON.stringify(surface)
-            for (const marker of [SECRET, USER, "ssh.example.test", "postgresql://", "/fixture/key"]) expect(text).not.toContain(marker)
+            expect(text).not.toContain(SECRET)
             expect(text).not.toContain('"fields"')
         }
+        expect(results[0].values).toEqual({
+            host: ssh.host, username: USER, port: "2200", keyfile: "/fixture/key", agent: "fixture-agent",
+        })
+        expect(results[1].values).toEqual({ connection: db.connection, username: db.username })
+        expect(results[2].values).toBeUndefined()
         expect(results[0].configured).toEqual({ host: true, username: true, port: true, keyfile: true, agent: true, password: true, keypass: true })
         expect(f.writes[0].expected).toEqual({ status: "missing" })
 
@@ -438,7 +536,6 @@ describe("AutoChamber credential profiles", (): void => {
         const original = success(await f.service.listCredentialProfiles()).profiles[0]
         expect(original.revision).toEqual(expect.any(String))
         const request = updateInput(original, { username: { op: "keep" }, port: { op: "clear" }, password: { op: "set", value: `${SECRET}-new` } })
-        expectFailure(await f.service.updateCredentialProfile({ ...request, confirm: false }), "confirmation_required")
         expectFailure(await f.service.updateCredentialProfile({ ...request, confirmPlaintext: false }), "plaintext_confirmation_required")
         const updated = success(await f.service.updateCredentialProfile(request))
         expect(updated.configured.port).toBe(false)

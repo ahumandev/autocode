@@ -361,7 +361,6 @@ describe("credential profile compact rows", () => {
         action.value = "set"
         action.trigger("change")
         secret.value = "synthetic-secret"
-        checks[1].checked = true
         checks[0].checked = true
         expect(secret.disabled).toBe(false)
         expect(omitted.disabled).toBe(false)
@@ -373,13 +372,13 @@ describe("credential profile compact rows", () => {
         form.trigger("submit")
         expect(writes).toHaveLength(0)
         expect(secret.value).toBe("synthetic-secret")
-        expect(checks.map((check): boolean => check.checked)).toEqual([true, true])
+        expect(checks.map((check): boolean => check.checked)).toEqual([true])
         dispose.setReadOnly(false)
         expect(action.disabled).toBe(false)
         expect(secret.disabled).toBe(false)
         expect(omitted.disabled).toBe(false)
         expect(secret.value).toBe("synthetic-secret")
-        expect(checks.map((check): boolean => check.checked)).toEqual([true, true])
+        expect(checks.map((check): boolean => check.checked)).toEqual([true])
         dispose()
         expect(secret.value).toBe("")
     })
@@ -465,7 +464,7 @@ describe("credential profile compact rows", () => {
         dispose()
     })
 
-    test.each([false, true])("requires confirmation and plaintext consent before explicit write; failure=%s", async (fail) => {
+    test.each([false, true])("requires plaintext consent before explicit write; failure=%s", async (fail) => {
         const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes, fail))
@@ -484,17 +483,15 @@ describe("credential profile compact rows", () => {
         secret.value = "synthetic-secret"
         secret.trigger("input")
         expect(writes).toHaveLength(0)
-        checks[0].checked = true
         submit.trigger("click")
         expect(writes).toHaveLength(0)
         expect(secret.value).toBe("")
-        expect(find(root, (node): boolean => node.textContent === "Confirmation and any required plaintext consent are required; entered values were cleared.")).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent === "Plaintext consent is required; entered values were cleared.")).toBeDefined()
         secret.value = "synthetic-secret"
         checks[0].checked = true
-        checks[1].checked = true
         submit.trigger("click")
         expect(writes).toHaveLength(1)
-        expect(writes[0]).toMatchObject({ provider: "text", expectedPolicy: "text", confirmed: true, plaintextConsent: true,
+        expect(writes[0]).toMatchObject({ provider: "text", expectedPolicy: "text", plaintextConsent: true,
             fields: { authorization: { op: "set", value: "synthetic-secret" } } })
         expect(secret.value).toBe("")
         await Promise.resolve()

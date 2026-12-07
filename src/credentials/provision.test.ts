@@ -3,8 +3,8 @@ import { Buffer } from "node:buffer"
 import { mkdtemp, readdir, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { type PlaintextCredentialOptions } from "./plaintext"
-import { writePlaintextProfile } from "./provision"
+import { readPlaintextCredentialStore, type PlaintextCredentialOptions } from "./plaintext"
+import { deletePlaintextProfile, writePlaintextProfile } from "./provision"
 import { CredentialError, MAX_CREDENTIAL_ENVELOPE_BYTES, MAX_CREDENTIAL_FIELD_BYTES, type CredentialErrorCode, type CredentialKind } from "./types"
 import * as windowsFiles from "./windows-files"
 import * as windowsProcess from "./windows-process"
@@ -43,6 +43,31 @@ async function expectCredentialError(action: () => Promise<unknown>, code: Crede
 }
 
 describe("plaintext profile provisioning validation", (): void => {
+    test.skipIf(process.platform === "win32")("deletes only the guarded plaintext profile", async (): Promise<void> => {
+        const root = await mkdtemp(join(tmpdir(), "autocode-delete-"))
+        const options = { globalConfigRoot: join(root, "config") }
+        const selected = { connection: "postgres://localhost/selected" }
+        const other = { connection: "postgres://localhost/other" }
+        try {
+            await writePlaintextProfile("db", "SELECTED", selected, options)
+            await writePlaintextProfile("db", "OTHER", other, options)
+            await writePlaintextProfile("rest", "SELECTED", { authorization: SECRET_CANARY }, options)
+            await expect(deletePlaintextProfile("db", "SELECTED", options, {
+                kind: "db", id: "SELECTED", status: "found", profile: other,
+            })).rejects.toBeInstanceOf(CredentialError)
+            await deletePlaintextProfile("db", "SELECTED", options, {
+                kind: "db", id: "SELECTED", status: "found", profile: selected,
+            })
+            const result = await readPlaintextCredentialStore(options)
+            if (result.status !== "found") throw new Error("Store unavailable")
+            expect(result.store.profiles.db?.SELECTED).toBeUndefined()
+            expect(result.store.profiles.db?.OTHER).toEqual(other)
+            expect(result.store.profiles.rest?.SELECTED).toEqual({ authorization: SECRET_CANARY })
+        } finally {
+            await rm(root, { recursive: true, force: true })
+        }
+    })
+
     test("finishes ID, profile, envelope, and options validation before creating any paths", async (): Promise<void> => {
         const root = await mkdtemp(join(tmpdir(), "autocode-provision-"))
         const run = spyOn(windowsProcess, "runWindowsCredentialOperation").mockImplementation(async (): Promise<never> => {
