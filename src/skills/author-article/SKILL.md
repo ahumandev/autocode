@@ -23,12 +23,11 @@ Follow these instructions before reviewing/writing professional articles/reports
 
 ## Style Rules
 
-- Add introduction if missing. State article topic, but not main argument or point. Trigger curiosity. Do not offend groups or people strongly opposed to main argument.
+- Add introduction if missing. State article topic, but not main argument or point. Trigger curiosity.
 - Write articles in third person, like textbook.
 - Content must be convincing, not "the article position view..." or "the article favour..." as disagree with own content.
 - Never refer to own article - just deliver message/content.
 - Replace arrogant, offensive, or divisive tone. Replace sarcasm and rhetorical questions with objective statements.
-- Write diplomatically. Do not offend people groups.
 - Use professional tone. Explain academic and technical words in basic layman terms for non-Christians.
 - Allow "I think", "We believe", and "It's possible" only for unproven opinion.
 - Replace em dashes (—) and en dashes (–) with short sentences and periods. Except quoted text.
@@ -116,5 +115,5 @@ keywords: [Keywords]
 ## Frontmatter Rules
 
 - Add frontmatter by default, unless user says otherwise.
-- Description is SEO meta tag. Max 160 chars. Complement introduction: state article topic, hide main argument and solution, trigger curiosity. Do not offend groups or viewpoints. Do not start with verb. State article problem.
+- Description is SEO meta tag. Max 160 chars. Complement introduction: state article topic, hide main argument and solution, trigger curiosity. Do not start with verb. State article problem.
 - Set `keywords` to useful CSV keywords from main points. Use unique keywords. Avoid common or generic words.
