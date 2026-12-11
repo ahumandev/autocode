@@ -24,7 +24,7 @@ const PROFILES = {
     rest: { authorization: ` Bearer ${SECRET}:é漢🧪 ` },
 } satisfies CredentialProfileMap
 const runtimePath = fileURLToPath(new URL("./runtime.ts", import.meta.url))
-const windowsPath = fileURLToPath(new URL("./windows.ts", import.meta.url))
+const windowsRuntimePath = fileURLToPath(new URL("./windows-runtime.ts", import.meta.url))
 const processPath = fileURLToPath(new URL("./windows-process.ts", import.meta.url))
 const typesPath = fileURLToPath(new URL("./types.ts", import.meta.url))
 
@@ -51,8 +51,8 @@ const isolatedIoGuard = `
 const isolatedNativeProvider = `
     const nativeReads = []
     let nativeResult = { status: "missing" }
-    mock.module(windowsPath, () => ({
-        createWindowsCredentialProvider: () => ({
+    mock.module(windowsRuntimePath, () => ({
+        createWindowsRuntimeProvider: () => ({
             async read(kind, id) { nativeReads.push({ kind, id }); return nativeResult },
         }),
     }))
@@ -119,7 +119,7 @@ async function runIsolated(script: string): Promise<void> {
     const prelude = `
         import { expect, mock } from "bun:test"
         const runtimePath = ${JSON.stringify(runtimePath)}
-        const windowsPath = ${JSON.stringify(windowsPath)}
+        const windowsRuntimePath = ${JSON.stringify(windowsRuntimePath)}
         const processPath = ${JSON.stringify(processPath)}
         const secret = ${JSON.stringify(SECRET)}
         const plaintextWarning = ${JSON.stringify(PLAINTEXT_CREDENTIAL_WARNING)}
@@ -177,6 +177,7 @@ describe("runtime credential resolver on Windows", (): void => {
             const current = pending.pop()!
             if (visited.has(current.href)) continue
             visited.add(current.href)
+            if (/\.jsonc?$/i.test(current.pathname)) continue
             const imports = transpiler.scanImports(await readFile(current, "utf8"))
             for (const dependency of imports) {
                 expect(dependency.path).not.toMatch(/(?:^|\/)provision(?:\.[cm]?[jt]s)?$/)
@@ -428,6 +429,7 @@ describe("runtime credential resolver on Windows", (): void => {
             const before = await snapshotTree(root)
             await runIsolated(`
                 ${isolatedIoGuard}
+                ${isolatedNativeProvider}
                 forbidIo(false)
                 const operations = []
                 class WindowsCredentialProcessError extends CredentialError {}
@@ -435,7 +437,6 @@ describe("runtime credential resolver on Windows", (): void => {
                     WindowsCredentialProcessError,
                     async runWindowsCredentialOperation(request) {
                         operations.push(request.operation)
-                        if (request.operation === "read") return { version: 1, status: "missing" }
                         const error = new WindowsCredentialProcessError("denied")
                         error.message = secret + " " + ${JSON.stringify(root)}
                         Object.defineProperty(error, "cause", { value: secret, enumerable: true })
@@ -448,7 +449,8 @@ describe("runtime credential resolver on Windows", (): void => {
                 const id = ${JSON.stringify(uniqueId())}
                 const resolver = createRuntimeCredentialResolver({ globalConfigRoot: root, warn: (message) => warnings.push(message) })
                 await expectFailure(() => resolver.resolve("ssh", id), "denied", [id, root])
-                expect(operations).toEqual(["read", "file-read"])
+                expect(nativeReads).toEqual([{ kind: "ssh", id }])
+                expect(operations).toEqual(["file-read"])
                 expect(warnings).toEqual([])
                 expect(ioCalls).toEqual([])
             `)

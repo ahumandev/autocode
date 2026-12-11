@@ -3,6 +3,7 @@ import { basename, extname } from "node:path"
 import type { ToolContext } from "@opencode-ai/plugin"
 import { createRetryResponse } from "@/utils/tools"
 import { validateFilePath } from "@/utils/validate_file_path"
+import { readConfigForDisplay, validateConfigWrite } from "@/credentials/config-display"
 import type { ConfigAdapter, ConfigTarget, ConfigMode, RetryResult } from "./types"
 
 export function configModeFromExtension(input: string): ConfigMode | "markdown" | undefined {
@@ -39,9 +40,10 @@ export function createLocalConfigAdapter(context?: ToolContext): ConfigAdapter {
             return { ok: true, value: { absolutePath: result.value, mode: configModeFromExtension(input as string) as ConfigMode } }
         },
         async read(target: ConfigTarget): Promise<string> {
-            return readFile(target.absolutePath, "utf8")
+            return readConfigForDisplay(target.absolutePath, (): Promise<string> => readFile(target.absolutePath, "utf8"))
         },
         async write(target: ConfigTarget, raw: string): Promise<void> {
+            await validateConfigWrite(target.absolutePath, raw)
             await writeFile(target.absolutePath, raw, "utf8")
         },
         parseStringContent: false

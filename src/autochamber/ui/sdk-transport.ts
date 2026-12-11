@@ -20,9 +20,8 @@ const SCALAR_PATHS: Record<string, string[]> = {
     syncMethod: ["autocode", "sandbox", "sync_method"],
     distroCachePath: ["autocode", "sandbox", "distro", "cache_path"],
     distroExpire: ["autocode", "sandbox", "distro", "expire"],
-    skillsFreeze: ["autocode", "skills", "freeze"],
     memoryDirectory: ["autocode", "memory", "directory"],
-    credentialsProvider: ["credentials", "provider"],
+    credentialsProvider: ["autocode", "credentials", "provider"],
 }
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -44,6 +43,9 @@ function errorCode(code: unknown, status: number): UiIssueCode {
         case "invalid_config": return "read-only"
         case "invalid_request": case "confirmation_required": case "plaintext_confirmation_required": return "invalid"
         case "write_failed": return "failed"
+        case "partial_write": return "partial-write"
+        case "unknown_write": return "unknown-write"
+        case "rolled_back": return "rolled-back"
         default: return status === 404 ? "missing" : status === 413 ? "too-large" : "unavailable"
     }
 }
@@ -115,7 +117,8 @@ function valueView<T extends Scalar>(scope: SettingsScope, effective: readonly S
     const source = origin(resolved?.source)
     const state = scope.invalidPaths?.some((item): boolean => samePath(item, path)) ? "invalid"
         : effective === undefined ? "unavailable" : raw
-            ? resolved?.source?.scopeId === scope.id && samePath(resolved.source.path, path) ? "local" : "overridden"
+            ? resolved?.source?.scopeId === scope.id && (samePath(resolved.source.path, path)
+                || (samePath(path, SCALAR_PATHS.credentialsProvider) && samePath(resolved.source.path, ["credentials", "provider"]))) ? "local" : "overridden"
             : resolved?.value !== null && resolved?.value !== undefined ? resolved.source ? "inherited" : "unattributed" : "unset"
     return {
         ...(raw ? { raw: raw.value as T } : {}),
@@ -172,7 +175,6 @@ function scopeSettings(scope: SettingsScope, effective: ServiceSettings["effecti
             ...(defaults?.distroCachePathHint !== undefined ? { conditionalCachePathDefault: defaults.distroCachePathHint } : {}) },
         distroExpire: { ...valueView(scope, values, SCALAR_PATHS.distroExpire),
             ...(defaults?.distroExpireByMethod ? { conditionalExpiryDefault: defaults.distroExpireByMethod } : {}) },
-        skillsFreeze: { ...valueView(scope, values, SCALAR_PATHS.skillsFreeze), ...(defaults?.skillsFreeze !== undefined ? { defaultValue: defaults.skillsFreeze } : {}) },
         memoryDirectory: { ...valueView(scope, values, SCALAR_PATHS.memoryDirectory), ...(defaults?.memoryDirectory !== undefined ? { defaultValue: defaults.memoryDirectory } : {}) },
         credentialsProvider: { ...valueView(scope, values, SCALAR_PATHS.credentialsProvider), ...(defaults?.credentialsProvider !== undefined ? { defaultValue: defaults.credentialsProvider } : {}) },
         externalDirectories: {
@@ -188,7 +190,6 @@ function settingsSnapshot(data: unknown): SettingsSnapshot | undefined {
     if (!object(data) || !Array.isArray(data.scopes) || !validEffective(data.effective)) return undefined
     if (data.defaults !== undefined && (!object(data.defaults)
         || (data.defaults.syncMethod !== undefined && (typeof data.defaults.syncMethod !== "string" || !["auto", "overlayfs", "reflink", "copy"].includes(data.defaults.syncMethod)))
-        || (data.defaults.skillsFreeze !== undefined && typeof data.defaults.skillsFreeze !== "boolean")
         || (data.defaults.memoryDirectory !== undefined && typeof data.defaults.memoryDirectory !== "string")
         || (data.defaults.distroCachePathHint !== undefined && (typeof data.defaults.distroCachePathHint !== "string"
             || data.defaults.distroCachePathHint.length === 0 || data.defaults.distroCachePathHint.length > 8192
@@ -275,9 +276,9 @@ function profileSnapshot(data: unknown): ProfilesSnapshot | undefined {
         if (seen.has(name)) return undefined
         seen.add(name)
         providers.push({ provider: name, supported: item.supported,
-            writable: name !== "linux" && item.supported && !item.readOnly && !item.unavailable && !item.truncated,
+            writable: item.supported && !item.readOnly && !item.unavailable && !item.truncated,
             issues: [
-                ...(name === "linux" || item.readOnly ? [{ code: "read-only" as const }] : []),
+                ...(item.readOnly ? [{ code: "read-only" as const }] : []),
                 ...(item.truncated ? [{ code: "truncated" as const }] : item.unavailable ? [{ code: "provider-unavailable" as const }] : []),
             ] })
     }
@@ -293,7 +294,7 @@ function profileSnapshot(data: unknown): ProfilesSnapshot | undefined {
             writable: providers.some((item): boolean => item.provider === name && item.writable)
                 && !row.readOnly && !row.unavailable && typeof row.revision === "string" && row.revision.length > 0,
             issues: [
-                ...(name === "linux" || row.readOnly ? [{ code: "read-only" as const }] : []),
+                ...(row.readOnly ? [{ code: "read-only" as const }] : []),
                 ...(row.unavailable ? [{ code: "provider-unavailable" as const }] : []),
             ],
             ...(typeof row.revision === "string" && row.revision ? { revision: row.revision } : {}),
@@ -318,8 +319,8 @@ function profileSnapshot(data: unknown): ProfilesSnapshot | undefined {
             }, values })
         } else {
             if (row.values !== undefined && !object(row.values)) return undefined
-            const values: Partial<Record<"connection" | "username", string>> = {}
-            for (const field of ["connection", "username"] as const) {
+            const values: Partial<Record<"username", string>> = {}
+            for (const field of ["username"] as const) {
                 const value = row.values?.[field]
                 if (value !== undefined && typeof value !== "string") return undefined
                 if (value !== undefined) values[field] = value
@@ -349,6 +350,7 @@ function settingPatches(change: SettingWrite["change"], context: ScopeContext): 
     if (change.kind === "scalar") {
         const path = SCALAR_PATHS[change.key]
         if (!path || (change.key === "credentialsProvider" && !context.roles.includes("global"))) return undefined
+        if (change.key === "credentialsProvider" && change.op === "set" && change.value === "auto") return undefined
         if (change.key === "tierSelector" && change.op === "set"
             && (!isMappingName(change.value) || !context.selectableProviders.includes(change.value))) return undefined
         return [change.op === "set" ? { op: "set", path, value: change.value } : { op: "remove", path }]

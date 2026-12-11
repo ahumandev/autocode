@@ -86,6 +86,7 @@ async function createArtifactFixture(): Promise<string> {
         type: "module",
         main: "./dist/plugin.js",
         types: "./dist/plugin.d.ts",
+        bin: { autocode: "./dist/plugin.js" },
         private: false,
         publishConfig: { access: "public" },
         files: ["dist"],
@@ -93,7 +94,7 @@ async function createArtifactFixture(): Promise<string> {
     await writeFixtureFile(root, "src/skills/builtin/SKILL.md", fixtureSkillContent)
     await writeFixtureFile(root, "src/skills/builtin/references/support.md", "Built-in support asset\n")
     await writeFixtureFile(root, "src/skills/builtin/ignored.test.ts", "export {}\n")
-    await writeFixtureFile(root, "dist/plugin.js", 'export default { id: "autocode", setup() {} }\n')
+    await writeFixtureFile(root, "dist/plugin.js", '#!/usr/bin/env node\nexport default { id: "autocode", setup() {} }\nexport function runAutocodeCli() {}\nif (process.argv.includes("--help")) console.log("autocode credentials")\n')
     await writeFixtureFile(root, "dist/plugin.d.ts", "export {}\n")
     const copied = await runScript(root, "copy-skill-sources.ts")
     expect(copied.exitCode).toBe(0)

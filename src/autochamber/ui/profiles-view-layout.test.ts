@@ -8,6 +8,7 @@ class FakeElement {
     constructor(readonly tag: string = "") {}
     textContent = ""
     className = ""
+    id = ""
     type = ""
     value = ""
     checked = false
@@ -60,6 +61,12 @@ function selectId(root: FakeElement, id: string): FakeElement {
     input.value = id
     input.trigger("input")
     return input
+}
+
+function selectKind(root: FakeElement, kind: string): void {
+    const input = required(root, (node): boolean => node.attributes.get("aria-label") === "Profile kind")
+    input.value = kind
+    input.trigger("change")
 }
 
 describe("credential profile compact rows", () => {
@@ -127,6 +134,40 @@ describe("credential profile compact rows", () => {
         }
     }
 
+    test("explains target storage and unavailable legacy integration", async () => {
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        await dispose.settled()
+        expect(find(root, (node): boolean => node.textContent.includes("autocode.credentials.<provider>.<kind>.<profile>.<field>"))).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Windows stores username and password in a Generic Credential"))).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Linux stores complete profiles in Secret Service"))).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Windows writes update native credentials and config separately; changes are not atomic."))).toBeDefined()
+        dispose()
+    })
+
+    test("creates a Linux profile when its writer is available", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        service.readProfiles = async () => ({ ok: true, value: {
+            profiles: [], writable: true, issues: [], plaintextDisposition: "not-required", policy: "linux", createDestination: "linux",
+            providers: [{ provider: "linux", supported: true, writable: true, issues: [] }],
+        } })
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectId(root, "api")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const secret = required(form, (node): boolean => node.attributes.get("aria-label") === "New Authorization")
+        expect(secret.type).toBe("password")
+        secret.value = "linux-canary"
+        secret.trigger("input")
+        form.trigger("submit")
+        expect(writes[0]).toMatchObject({ provider: "linux", expectedPolicy: "linux", plaintextConsent: false,
+            fields: { authorization: { op: "set", value: "linux-canary" } } })
+        expect(secret.value).toBe("")
+        dispose()
+    })
+
     test.each([
         { name: "absent catalog", providers: undefined },
         { name: "empty catalog", providers: [] },
@@ -147,22 +188,31 @@ describe("credential profile compact rows", () => {
         dispose()
     })
 
-    test.each([false, true])("shows explicit Windows writable status and preserves selector gating: %s", async (writable) => {
+    test.each([false, true])("warns only when Windows writing is unavailable and preserves selector gating: %s", async (writable) => {
         const service = transport([])
         service.readProfiles = async () => ({ ok: true, value: {
             profiles: [], writable: true, issues: [], plaintextDisposition: "unknown", policy: "windows",
             ...(writable ? { createDestination: "windows" as const } : {}),
             providers: [
                 { provider: "text", supported: true, writable: true, issues: [] },
-                { provider: "windows", supported: true, writable, issues: [] },
+                { provider: "windows", supported: true, writable, issues: writable ? [] : [{ code: "provider-denied" }] },
             ],
         } })
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service)
         await dispose.settled()
         const status = `windows: ${writable ? "available for writing" : "unavailable for writing"}`
-        expect(find(root, (node): boolean => node.textContent === status)).toBeDefined()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(!writable)
+        expect(find(root, (node): boolean => node.textContent.startsWith("Provider policy is global-only. With auto"))).toBeUndefined()
+        expect(find(root, (node): boolean => node.textContent.startsWith("Writes never fall back."))).toBeUndefined()
+        expect(find(root, (node): boolean => node.textContent === "Policy: windows")).toBeUndefined()
+        const message = find(root, (node): boolean => node.textContent === status)
+        if (writable) {
+            expect(message).toBeUndefined()
+        } else {
+            expect(message?.className).toBe("notice")
+            expect(find(root, (node): boolean => node.textContent === "Access to the credential provider was denied.")).toBeDefined()
+        }
+        expect(find(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.") !== undefined).toBe(!writable)
         if (writable) {
             const id = required(root, (node): boolean => node.attributes.get("aria-label") === "Profile ID")
             id.value = "synthetic"
@@ -194,7 +244,7 @@ describe("credential profile compact rows", () => {
         expect(find(root, (node): boolean => node.textContent === "Credential provider is locked.")).toBeUndefined()
         expect(find(root, (node): boolean => node.textContent === "Access to the credential provider was denied.")).toBeUndefined()
         expect(find(root, (node): boolean => node.textContent === "The operation failed.")).toBeDefined()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(find(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         dispose()
     })
 
@@ -212,7 +262,7 @@ describe("credential profile compact rows", () => {
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service)
         await dispose.settled()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(find(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         expect(find(root, (node): boolean => node.textContent === "text: status unknown")).toBeDefined()
         dispose()
     })
@@ -228,7 +278,7 @@ describe("credential profile compact rows", () => {
         const dispose = mountProfiles(root as unknown as HTMLElement, service)
         await dispose.settled()
         expect(find(root, (node): boolean => node.textContent === "windows: status unknown")).toBeDefined()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(find(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         dispose()
     })
 
@@ -282,7 +332,7 @@ describe("credential profile compact rows", () => {
         expect(find(root, (node): boolean => node.textContent === "windows: unavailable for writing")).toBeDefined()
         providers = [{ provider: "windows", supported: true, writable: true, issues: [] }]
         expect(await dispose.refresh()).toBe("success")
-        expect(find(root, (node): boolean => node.textContent === "windows: available for writing")).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent === "windows: available for writing")).toBeUndefined()
         expect(find(root, (node): boolean => node.textContent === "windows: unavailable for writing")).toBeUndefined()
         expect(region.children.map((node): string => node.textContent)).toEqual(["Profiles refreshed"])
         providers = undefined
@@ -297,7 +347,6 @@ describe("credential profile compact rows", () => {
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
         await Promise.resolve()
-        required(root, (node): boolean => node.textContent === "Create REST profile").trigger("click")
         selectId(root, "synthetic_id")
         expect(actionSpy).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ label: "Cancel", variant: "outline" }))
         required(root, (node): boolean => node.textContent === "Cancel").trigger("click")
@@ -311,14 +360,13 @@ describe("credential profile compact rows", () => {
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes), drafts, "scope-a")
         await Promise.resolve()
-        required(root, (node): boolean => node.textContent === "Create REST profile").trigger("click")
         const id = selectId(root, "synthetic_id")
         const row = required(root, (node): boolean => node.className === "credentials-field-row"
             && node.children[0]?.children[0]?.textContent === "Authorization")
         expect(row.children.map((node): string => node.tag)).toEqual(["div", "input", "select"])
         expect(row.children[1].attributes.get("aria-label")).toBe("New Authorization")
         expect(row.children[2].attributes.get("aria-label")).toBe("Action for Authorization")
-        expect(row.children[1].type).toBe("text")
+        expect(row.children[1].type).toBe("password")
         expect(row.children[1].value).toBe("")
         id.value = "synthetic_id"
         row.children[2].value = "set"
@@ -344,13 +392,10 @@ describe("credential profile compact rows", () => {
         const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes))
         dispose.setReadOnly(true)
         await Promise.resolve()
-        const create = required(root, (node): boolean => node.textContent === "Create REST profile")
-        expect(create.disabled).toBe(true)
         expect(find(root, (node): boolean => node.textContent === "Refresh")).toBeUndefined()
-        create.trigger("click")
+        selectId(root, "synthetic_id")
         expect(find(root, (node): boolean => node.tag === "form")).toBeUndefined()
         dispose.setReadOnly(false)
-        create.trigger("click")
         selectId(root, "synthetic_id")
         const form = required(root, (node): boolean => node.tag === "form")
         const rows = findAll(form, (node): boolean => node.className === "credentials-field-row")
@@ -368,7 +413,7 @@ describe("credential profile compact rows", () => {
         expect(action.disabled).toBe(true)
         expect(secret.disabled).toBe(true)
         expect(required(form, (node): boolean => node.textContent === "Create").disabled).toBe(true)
-        expect(required(form, (node): boolean => node.textContent === "Cancel").disabled).toBe(false)
+        expect(required(form, (node): boolean => node.textContent === "Cancel").disabled).toBe(true)
         form.trigger("submit")
         expect(writes).toHaveLength(0)
         expect(secret.value).toBe("synthetic-secret")
@@ -396,13 +441,12 @@ describe("credential profile compact rows", () => {
             providers: [{ provider: "text", supported: true, writable: true, issues: [] }],
         } })
         await Promise.resolve()
-        const create = required(root, (node): boolean => node.textContent === "Create REST profile")
-        expect(create.disabled).toBe(true)
         expect(find(root, (node): boolean => node.textContent === "Refresh")).toBeUndefined()
-        create.trigger("click")
+        selectId(root, "synthetic_id")
         expect(find(root, (node): boolean => node.tag === "form")).toBeUndefined()
         dispose.setReadOnly(false)
-        expect(create.disabled).toBe(false)
+        selectId(root, "synthetic_id")
+        expect(find(root, (node): boolean => node.tag === "form")).toBeDefined()
         expect(writes).toHaveLength(0)
         dispose()
     })
@@ -413,7 +457,6 @@ describe("credential profile compact rows", () => {
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes), drafts, "scope-a")
         await dispose.settled()
-        required(root, (node): boolean => node.textContent === "Create REST profile").trigger("click")
         const id = selectId(root, "synthetic_id")
         const secret = required(root, (node): boolean => node.dataset.autochamberPrivate === "authorization")
         id.value = "synthetic_id"
@@ -464,12 +507,335 @@ describe("credential profile compact rows", () => {
         dispose()
     })
 
+    test("DB create reports each invalid field without clearing values and accepts corrections", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes))
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const username = required(form, (node): boolean => node.attributes.get("aria-label") === "New Username")
+        const password = required(form, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        connection.value = "unsupported://host"
+        username.value = "   "
+        password.value = "synthetic-secret"
+        for (const input of [connection, username, password]) input.trigger("input")
+        const consent = required(form, (node): boolean => node.type === "checkbox")
+        consent.checked = true
+        const submit = required(form, (node): boolean => node.tag === "button" && node.textContent === "Create")
+        submit.trigger("click")
+        expect(writes).toHaveLength(0)
+        expect(find(root, (node): boolean => node === form)).toBeDefined()
+        expect([connection.value, username.value, password.value]).toEqual(["unsupported://host", "   ", "synthetic-secret"])
+        expect(consent.checked).toBe(true)
+        expect(connection.attributes.get("aria-invalid")).toBe("true")
+        expect(username.attributes.get("aria-invalid")).toBe("true")
+        expect(password.attributes.get("aria-invalid")).toBe("false")
+        const connectionError = required(form, (node): boolean => node.textContent.includes("PostgreSQL, MySQL"))
+        const usernameError = required(form, (node): boolean => node.textContent === "Enter a nonblank value or omit this field.")
+        expect(connectionError.className).toBe("notice danger")
+        expect(usernameError.className).toBe("notice danger")
+        const status = required(root, (node): boolean => node.textContent === "Correct the indicated profile fields.")
+        expect(status.className).toBe("status danger")
+        expect(status.attributes.get("aria-live")).toBe("polite")
+        expect(connection.attributes.get("aria-describedby")?.split(" ")).toContain(connectionError.id)
+        expect(username.attributes.get("aria-describedby")?.split(" ")).toContain(usernameError.id)
+        connection.value = "jdbc:postgresql://localhost/db"
+        username.value = "user"
+        connection.trigger("input")
+        username.trigger("input")
+        submit.trigger("click")
+        expect(status.textContent).toBe("Writing profile.")
+        expect(status.className).toBe("status")
+        expect(connectionError.textContent).toBe("")
+        expect(usernameError.textContent).toBe("")
+        expect(connection.attributes.get("aria-invalid")).toBe("false")
+        expect(writes).toHaveLength(1)
+        expect(writes[0].fields).toMatchObject({
+            connection: { op: "set", value: "jdbc:postgresql://localhost/db" },
+            username: { op: "set", value: "user" },
+            password: { op: "set", value: "synthetic-secret" },
+        })
+        await Promise.resolve()
+        expect(password.value).toBe("")
+        dispose()
+    })
+
+    test("DB create requires connection and enforces UTF-8 profile size without exposing secrets", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes))
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const password = required(form, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        const submit = required(form, (node): boolean => node.tag === "button" && node.textContent === "Create")
+        submit.trigger("click")
+        expect(find(form, (node): boolean => node.textContent === "Connection is required.")).toBeDefined()
+        connection.value = "sqlite:db"
+        password.value = "é".repeat(32769)
+        connection.trigger("input")
+        password.trigger("input")
+        submit.trigger("click")
+        expect(password.attributes.get("aria-invalid")).toBe("true")
+        expect(find(form, (node): boolean => node.textContent === "Value exceeds 65536 bytes.")).toBeDefined()
+        expect(find(form, (node): boolean => node.textContent.includes(password.value))).toBeUndefined()
+        password.value = "x".repeat(65500)
+        password.trigger("input")
+        submit.trigger("click")
+        expect(find(form, (node): boolean => node.textContent === "Combined profile exceeds the storage size limit.")).toBeDefined()
+        expect(writes).toHaveLength(0)
+        dispose()
+        expect(password.value).toBe("")
+    })
+
+    test("DB create preserves fields on consent and server invalid errors", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        const readProfiles = service.readProfiles
+        let reads = 0
+        service.readProfiles = async () => { reads++; return readProfiles() }
+        service.writeProfile = async (request) => {
+            writes.push(request)
+            return { ok: false, issue: { code: "invalid" } }
+        }
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const password = required(form, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        connection.value = "file:database"
+        password.value = "synthetic-secret"
+        connection.trigger("input")
+        password.trigger("input")
+        const submit = required(form, (node): boolean => node.tag === "button" && node.textContent === "Create")
+        submit.trigger("click")
+        expect(writes).toHaveLength(0)
+        expect(password.value).toBe("synthetic-secret")
+        const status = required(root, (node): boolean => node.textContent === "Plaintext consent is required.")
+        expect(status.className).toBe("status danger")
+        required(form, (node): boolean => node.type === "checkbox").checked = true
+        submit.trigger("click")
+        expect(status.textContent).toBe("Writing profile.")
+        expect(status.className).toBe("status")
+        await Promise.resolve()
+        expect(writes).toHaveLength(1)
+        expect(find(root, (node): boolean => node === form)).toBeDefined()
+        expect(connection.value).toBe("file:database")
+        expect(password.value).toBe("synthetic-secret")
+        expect(find(root, (node): boolean => node.textContent.includes("rejected as invalid"))).toBeDefined()
+        expect(status.className).toBe("status danger")
+        expect(reads).toBe(1)
+        dispose()
+        expect(password.value).toBe("")
+    })
+
+    test("REST create retains invalid request feedback without refreshing", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        const readProfiles = service.readProfiles
+        let reads = 0
+        service.readProfiles = async () => { reads++; return readProfiles() }
+        service.writeProfile = async (request) => {
+            writes.push(request)
+            return { ok: false, issue: { code: "invalid" } }
+        }
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectId(root, "api")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const authorization = required(form, (node): boolean => node.attributes.get("aria-label") === "New Authorization")
+        authorization.value = "synthetic-secret"
+        authorization.trigger("input")
+        required(form, (node): boolean => node.type === "checkbox").checked = true
+        required(form, (node): boolean => node.textContent === "Create").trigger("click")
+        await Promise.resolve()
+        expect(reads).toBe(1)
+        expect(writes).toHaveLength(1)
+        expect(authorization.value).toBe("")
+        expect(required(root, (node): boolean => node.textContent === "The supplied value is invalid. Refresh before writing again.").className)
+            .toBe("status danger")
+        dispose()
+    })
+
+    test("profile ID validation clears error styling on valid selection", async () => {
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        await dispose.settled()
+        const input = selectId(root, "bad id")
+        const status = required(root, (node): boolean => node.textContent === "Enter a valid profile ID.")
+        expect(status.className).toBe("status danger")
+        input.value = "valid_id"
+        input.trigger("input")
+        expect(status.textContent).toBe("")
+        expect(status.className).toBe("status")
+        dispose()
+    })
+
+    test("missing profile fields use validation status styling", async () => {
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        await dispose.settled()
+        selectId(root, "valid_id")
+        const form = required(root, (node): boolean => node.tag === "form")
+        required(form, (node): boolean => node.textContent === "Create").trigger("click")
+        const status = required(root, (node): boolean => node.textContent.startsWith("Check profile ID, field changes, and required fields"))
+        expect(status.className).toBe("status danger")
+        dispose()
+    })
+
+    test("DB create scrubs secrets and refreshes on stale revision", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        service.writeProfile = async (request) => {
+            writes.push(request)
+            return { ok: false, issue: { code: "conflict" } }
+        }
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const password = required(form, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        connection.value = "mysql://localhost/db"
+        password.value = "synthetic-secret"
+        connection.trigger("input")
+        password.trigger("input")
+        required(form, (node): boolean => node.type === "checkbox").checked = true
+        required(form, (node): boolean => node.tag === "button" && node.textContent === "Create").trigger("click")
+        await Promise.resolve()
+        await dispose.settled()
+        expect(writes).toHaveLength(1)
+        expect(password.value).toBe("")
+        expect(find(root, (node): boolean => node === form)).toBeUndefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Changes conflict with a newer revision.")
+            && node.textContent.includes("Profiles refreshed"))).toBeDefined()
+        dispose()
+    })
+
+    test("Windows DB create failure refreshes once without retrying the write", async () => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        const initial: ProfilesSnapshot = {
+            profiles: [], writable: true, issues: [], plaintextDisposition: "not-required", policy: "windows", createDestination: "windows",
+            providers: [{ provider: "windows", supported: true, writable: true, issues: [] }],
+        }
+        let reads = 0
+        let resolveRefresh!: (result: Awaited<ReturnType<AutoChamberTransport["readProfiles"]>>) => void
+        service.readProfiles = () => {
+            if (++reads === 1) return Promise.resolve({ ok: true, value: initial })
+            return new Promise((resolve): void => { resolveRefresh = resolve })
+        }
+        service.writeProfile = async (request) => {
+            writes.push(request)
+            return { ok: false, issue: { code: "unavailable" } }
+        }
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const password = required(form, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        connection.value = "mysql://localhost/db"
+        password.value = "synthetic-secret"
+        connection.trigger("input")
+        password.trigger("input")
+        required(form, (node): boolean => node.textContent === "Create").trigger("click")
+        await Promise.resolve()
+        expect(reads).toBe(2)
+        expect(writes).toHaveLength(1)
+        expect(password.value).toBe("")
+        expect(find(root, (node): boolean => node.textContent === "Refreshing profiles.")).toBeDefined()
+        resolveRefresh({ ok: true, value: { ...initial, profiles: [{
+            kind: "db", id: "DATABASE", provider: "windows", revision: "new-revision", writable: true, issues: [],
+            fields: { connection: true, username: false, password: true },
+        }] } })
+        await dispose.settled()
+        expect(reads).toBe(2)
+        expect(writes).toHaveLength(1)
+        expect(find(root, (node): boolean => node.tag === "option" && node.value === "DATABASE")).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Profile creation could not be confirmed.")
+            && node.textContent.includes("This item is unavailable.") && node.textContent.includes("Profiles refreshed"))).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent.includes("Refresh before writing again."))).toBeUndefined()
+        dispose()
+    })
+
+    test.each(["failed", "thrown"])("reports create and refresh failures when %s", async (failure) => {
+        const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
+        const service = transport(writes)
+        const readProfiles = service.readProfiles
+        let reads = 0
+        service.readProfiles = async () => {
+            if (++reads === 1) return readProfiles()
+            if (failure === "thrown") throw new Error("synthetic refresh failure")
+            return { ok: false, issue: { code: "provider-denied" } }
+        }
+        service.writeProfile = async (request) => {
+            writes.push(request)
+            if (failure === "thrown") throw new Error("synthetic write failure")
+            return { ok: false, issue: { code: "unavailable" } }
+        }
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const connection = required(form, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        connection.value = "file:database"
+        connection.trigger("input")
+        required(form, (node): boolean => node.type === "checkbox").checked = true
+        required(form, (node): boolean => node.textContent === "Create").trigger("click")
+        await Promise.resolve()
+        await dispose.settled()
+        const status = required(root, (node): boolean => node.textContent.includes("Profile creation could not be confirmed."))
+        expect(status.textContent).toContain(failure === "thrown" ? "The operation failed." : "This item is unavailable.")
+        expect(status.textContent).toContain("Profile refresh failed.")
+        expect(status.textContent).toContain(failure === "thrown" ? "The operation failed." : "Access to the credential provider was denied.")
+        expect(status.textContent).toContain("Refresh before writing again.")
+        expect(reads).toBe(2)
+        expect(writes).toHaveLength(1)
+        expect(find(root, (node): boolean => node.tag === "form")).toBeUndefined()
+        dispose()
+    })
+
+    test("DB help uses input-associated focusable tooltips instead of static paragraphs", async () => {
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "database")
+        const form = required(root, (node): boolean => node.tag === "form")
+        const tooltips = findAll(form, (node): boolean => node.attributes.get("role") === "tooltip")
+        expect(tooltips).toHaveLength(2)
+        for (const [label, tooltip] of [["Connection", tooltips[0]], ["Password", tooltips[1]]] as const) {
+            const input = required(form, (node): boolean => node.attributes.get("aria-label") === `New ${label}`)
+            expect(input.attributes.get("aria-describedby")?.split(" ")).toContain(tooltip.id)
+            input.trigger("focus")
+            expect(tooltip.hidden).toBe(false)
+        }
+        expect(find(form, (node): boolean => node.tag === "p" && node.textContent.includes("Use database tools"))).toBeUndefined()
+        expect(find(form, (node): boolean => node.tag === "p" && node.textContent.includes("Stored connection and username"))).toBeUndefined()
+        dispose()
+    })
+
     test.each([false, true])("requires plaintext consent before explicit write; failure=%s", async (fail) => {
         const writes: Parameters<AutoChamberTransport["writeProfile"]>[0][] = []
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, transport(writes, fail))
         await Promise.resolve()
-        required(root, (node): boolean => node.textContent === "Create REST profile").trigger("click")
         selectId(root, "synthetic_id")
         const form = required(root, (node): boolean => node.tag === "form")
         const row = required(form, (node): boolean => node.className === "credentials-field-row"
@@ -486,7 +852,7 @@ describe("credential profile compact rows", () => {
         submit.trigger("click")
         expect(writes).toHaveLength(0)
         expect(secret.value).toBe("")
-        expect(find(root, (node): boolean => node.textContent === "Plaintext consent is required; entered values were cleared.")).toBeDefined()
+        expect(find(root, (node): boolean => node.textContent === "Plaintext consent is required; entered values were cleared.")?.className).toBe("status danger")
         secret.value = "synthetic-secret"
         checks[0].checked = true
         submit.trigger("click")
@@ -495,7 +861,9 @@ describe("credential profile compact rows", () => {
             fields: { authorization: { op: "set", value: "synthetic-secret" } } })
         expect(secret.value).toBe("")
         await Promise.resolve()
-        if (fail) expect(find(root, (node): boolean => node.textContent.includes("Refresh before writing again."))).toBeDefined()
+        await dispose.settled()
+        if (fail) expect(find(root, (node): boolean => node.textContent.includes("Profile creation could not be confirmed.")
+            && node.textContent.includes("Profiles refreshed"))).toBeDefined()
         expect(writes).toHaveLength(1)
         dispose()
     })

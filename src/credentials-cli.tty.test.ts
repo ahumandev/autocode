@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { Buffer } from "node:buffer"
 import { Readable } from "node:stream"
-import { runCredentialsCli, type CredentialsCliDependencies } from "./credentials-cli"
+import { readGuardedLine, runCredentialsCli, type CredentialsCliDependencies } from "./credentials-cli"
 import {
     MAX_CREDENTIAL_ENVELOPE_BYTES,
     MAX_CREDENTIAL_FIELD_BYTES,
@@ -317,6 +317,47 @@ function expectNoHiddenValues(fixture: CliFixture, values: readonly string[]): v
     const combined = [...fixture.stdout, ...fixture.stderr, ...fixture.prompts].join("")
     for (const value of values) expect(!combined.includes(value)).toBe(true)
 }
+
+describe("guarded hidden input", (): void => {
+    test("reads without echo and restores raw mode and listeners", async (): Promise<void> => {
+        const value = privateValue("guarded")
+        const fixture = createFixture([Buffer.from(`${value}\r`)])
+        const beforeStream = streamListeners(fixture.input)
+        const beforeSignals = signalListeners()
+        let matched = false
+        try {
+            const output = fixture.dependencies.promptOutput
+            if (output === undefined) throw new Error("Prompt output missing.")
+            await boundedRun(readGuardedLine(fixture.input, output, "Hidden: ").then((result): number => {
+                matched = result === value
+                return 0
+            }), fixture.input)
+            expect(matched).toBe(true)
+            expectNoHiddenValues(fixture, [value])
+            expectCleanup(fixture.input, beforeStream, beforeSignals, [true, false])
+        } finally {
+            fixture.input.stop()
+        }
+    })
+
+    test("rejects extra input after the confirmation line without echo", async (): Promise<void> => {
+        const value = privateValue("trailing")
+        const fixture = createFixture([Buffer.from(`yes\n${value}`)])
+        const beforeStream = streamListeners(fixture.input)
+        const beforeSignals = signalListeners()
+        try {
+            const output = fixture.dependencies.promptOutput
+            if (output === undefined) throw new Error("Prompt output missing.")
+            const code = await boundedRun(readGuardedLine(fixture.input, output, "Confirm: ")
+                .then((): number => 0, (): number => 1), fixture.input)
+            expect(code).toBe(1)
+            expectNoHiddenValues(fixture, [value])
+            expectCleanup(fixture.input, beforeStream, beforeSignals, [true, false])
+        } finally {
+            fixture.input.stop()
+        }
+    })
+})
 
 function expectFailure(fixture: CliFixture, code: number, message: string): void {
     expect(code).toBe(1)

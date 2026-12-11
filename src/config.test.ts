@@ -1,16 +1,18 @@
 import { describe, expect, test } from "bun:test"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { applyExternalDirectoryPolicy, buildAgents, toV2Permissions } from "./agents"
-import { collectExternalDirectories, loadAutocodeConfig } from "./config"
+import { collectExternalDirectories, DEFAULT_CREDENTIAL_PROVIDER, loadAutocodeConfig, loadAutocodeConfigDetails, parseGlobalCredentialProfiles, validateGlobalCredentialDocument } from "./config"
 import type { ConfigFileSystem, ModelTier, TierConfig } from "./config"
+import defaultAutocodeConfig from "./default-autocode.jsonc" with { type: "json" }
 import { createPlatformCapabilities } from "./utils/platform"
 import { resolveMemoryDirectory, resolveMemoryIndexPath } from "./utils/memory_directory"
 import { resolveOpenCodePaths } from "./utils/paths"
 import { permissionEffect, type PermissionRule } from "./utils/permissions"
+import { readSecureWindowsFile, WINDOWS_SECURE_FILE_MAX_BYTES, writeSecureWindowsFile } from "./credentials/windows-files"
 
-function makeFs(files: Record<string, string>, createdPaths: string[] = [], readPaths: string[] = [], writtenPaths: string[] = []): ConfigFileSystem {
+function makeFs(files: Record<string, string>, createdPaths: string[] = [], readPaths: string[] = []): ConfigFileSystem {
     return {
         readFileSync(path: string) {
             readPaths.push(path)
@@ -24,10 +26,6 @@ function makeFs(files: Record<string, string>, createdPaths: string[] = [], read
                 files[path] = contents
                 createdPaths.push(path)
             }
-        },
-        writeFileSync(path: string, contents: string) {
-            files[path] = contents
-            writtenPaths.push(path)
         },
     }
 }
@@ -92,6 +90,21 @@ describe("session config", () => {
     })
 })
 
+describe("obsolete skills config", () => {
+    test("ignores legacy options without rewriting existing config", async () => {
+        const content = JSON.stringify({
+            autocode: { skills: { freeze: true, bash: ["legacy"], code: ["legacy"], design: ["legacy"], test: ["legacy"] }, memory: { directory: "custom" } },
+        })
+        const files = { [globalAutocodeConfigPath()]: content }
+
+        const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files))
+
+        expect(result).not.toHaveProperty("skills")
+        expect(result.memory.directory).toBe("custom")
+        expect(files[globalAutocodeConfigPath()]).toBe(content)
+    })
+})
+
 describe("memory config", () => {
     test("creates and advertises the default memory directory", async () => {
         const files: Record<string, string> = {}
@@ -104,18 +117,18 @@ describe("memory config", () => {
     })
 
     test("defaults memory when an existing global config omits it", async () => {
-        const content = JSON.stringify({ autocode: { skills: { freeze: false } } })
+        const content = JSON.stringify({ autocode: { skills: {} } })
         const files = { [globalAutocodeConfigPath()]: content }
         const createdPaths: string[] = []
         const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files, createdPaths))
 
-        expect(result.memory.directory).toBe(".opencode/autocode/memory")
+        expect(result.memory).toEqual(defaultAutocodeConfig.autocode.memory)
         expect(createdPaths).toEqual([])
         expect(files[globalAutocodeConfigPath()]).toBe(content)
     })
 
     test.each([".opencode/autocode/memory", ".opencode/memory"])("preserves and resolves explicitly configured memory directory %s", async (directory) => {
-        const content = JSON.stringify({ autocode: { skills: { freeze: false }, memory: { directory } } })
+        const content = JSON.stringify({ autocode: { skills: {}, memory: { directory } } })
         const files = { [globalAutocodeConfigPath()]: content }
         const createdPaths: string[] = []
 
@@ -126,28 +139,29 @@ describe("memory config", () => {
         expect(resolveMemoryIndexPath("/project", result.memory.directory)).toBe(`/project/${directory}/INDEX.md`)
         const stored = JSON.parse(files[globalAutocodeConfigPath()])
         expect(stored.autocode.memory.directory).toBe(directory)
-        expect(stored.autocode.skills.freeze).toBe(false)
+        expect(stored.autocode.skills).toEqual({})
         expect(createdPaths).toEqual([])
     })
 
-    test.each([".opencode/autocode/memory", ".opencode/memory"])("preserves memory directory %s during global config normalization", async (directory) => {
+    test.each([".opencode/autocode/memory", ".opencode/memory"])("preserves memory directory %s without rewriting global config", async (directory) => {
         const root = mkdtempSync(join(tmpdir(), "autocode-memory-config-"))
         const previousConfig = process.env.OPENCODE_CONFIG_DIR
         const globalDirectory = join(root, "config")
         const project = join(root, "project")
         try {
-            mkdirSync(globalDirectory)
+            mkdirSync(globalDirectory, { mode: 0o700 })
             mkdirSync(project)
             process.env.OPENCODE_CONFIG_DIR = globalDirectory
             const configPath = join(globalDirectory, "autocode.jsonc")
-            writeFileSync(configPath, JSON.stringify({ autocode: { memory: { directory } } }))
+            const content = JSON.stringify({ autocode: { memory: { directory } } })
+            writeFileSync(configPath, content)
 
             const result = await loadAutocodeConfig(project, project)
 
             const stored = JSON.parse(readFileSync(configPath, "utf8"))
             expect(result.memory.directory).toBe(directory)
             expect(stored.autocode.memory.directory).toBe(directory)
-            expect(stored.autocode.skills.freeze).toBe(false)
+            expect(readFileSync(configPath, "utf8")).toBe(content)
         } finally {
             if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
             else process.env.OPENCODE_CONFIG_DIR = previousConfig
@@ -201,8 +215,7 @@ describe("external directory config", () => {
 
         expect(createdPaths).toEqual([globalAutocodeConfigPath()])
         const content = files[globalAutocodeConfigPath()]
-        expect(content).toContain('"skills"')
-        expect(content).toContain('"freeze": false')
+        expect(content).not.toContain('"skills"')
         expect(content).not.toContain('"bash"')
         expect(content).not.toContain('"code"')
         expect(content).not.toContain('"design"')
@@ -770,14 +783,11 @@ describe("model tier config", () => {
         const global = JSON.stringify({ autocode: { skills: {}, model, variant } })
         const local = JSON.stringify({ autocode: { model, variant } })
         const files = { [globalAutocodeConfigPath()]: global, [localAutocodeConfigPath("/wt")]: local }
-        const written: string[] = []
-
-        const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files, [], [], written))
+        const result = await loadAutocodeConfig("/wt", "/wt", makeFs(files))
 
         expect(result.tiers).toEqual({})
         expect(files[globalAutocodeConfigPath()]).toBe(global)
         expect(files[localAutocodeConfigPath("/wt")]).toBe(local)
-        expect(written).toEqual([])
     })
 
     test("merges modern direct and named fields across layers despite legacy keys", async () => {
@@ -833,8 +843,7 @@ describe("model tier config", () => {
 describe("credential config policy", () => {
     const providers = ["auto", "text", "windows", "linux"] as const
     const canary = "credential-policy-canary-never-echo"
-    const invalidGlobalPolicyMessage = "autocode: invalid global autocode.jsonc credentials policy; supported top-level credentials.provider values: auto, text, windows, linux"
-    const nestedGlobalPolicyMessage = "autocode: global autocode.jsonc does not support autocode.credentials; move policy to top-level credentials.provider."
+    const invalidGlobalPolicyMessage = "autocode: invalid global autocode.jsonc credentials policy; supported autocode.credentials.provider values: auto, text, windows, linux"
     const ignoredPolicyLocations = ["root", "nested", "both"] as const
     const worktree = resolve("/wt")
     const ancestor = resolve("/wt/packages")
@@ -856,7 +865,7 @@ describe("credential config policy", () => {
         ["missing global config", undefined],
         ["empty global object", {}],
         ["omitted credentials", { autocode: {} }],
-        ["empty credentials object", { credentials: {} }],
+        ["empty credentials object", { autocode: { credentials: {} } }],
     ]
     const invalidCredentials: [string, unknown][] = [
         ["native provider", { provider: "native" }],
@@ -894,7 +903,7 @@ describe("credential config policy", () => {
         ["legacy aliases", { model: { spy: "legacy/spy" }, variant: { spy: "legacy" } }, {}],
     ]
 
-    async function withCredentialFixture(run: (project: string) => Promise<void>): Promise<void> {
+    async function withCredentialFixture(run: (project: string) => Promise<void>, privateConfig: boolean = false): Promise<void> {
         const originalConfigDir = process.env.OPENCODE_CONFIG_DIR
         const originalXdgConfigHome = process.env.XDG_CONFIG_HOME
         const owned = mkdtempSync(join(tmpdir(), "autocode-config-policy-"))
@@ -902,7 +911,13 @@ describe("credential config policy", () => {
         try {
             const globalDirectory = join(owned, "global")
             const projectDirectory = join(owned, "project")
-            mkdirSync(globalDirectory)
+            if (privateConfig && process.platform === "win32") {
+                const initializer = join(globalDirectory, "fixture-init")
+                await writeSecureWindowsFile(initializer, "", 1)
+                rmSync(initializer)
+            } else {
+                mkdirSync(globalDirectory, { mode: 0o700 })
+            }
             mkdirSync(projectDirectory)
             process.env.OPENCODE_CONFIG_DIR = globalDirectory
             process.env.XDG_CONFIG_HOME = join(owned, "xdg")
@@ -920,24 +935,178 @@ describe("credential config policy", () => {
         expect(existsSync(owned)).toBe(false)
     }
 
-    test.each(defaultConfigs)("loadAutocodeConfig defaults credentials to auto for %s", async (_label: string, config: unknown): Promise<void> => {
+    test.each(defaultConfigs)("loadAutocodeConfig defaults credentials to text for %s", async (_label: string, config: unknown): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
             const files: Record<string, string> = {}
             if (config !== undefined) files[globalAutocodeConfigPath()] = JSON.stringify(config)
 
             const result = await loadAutocodeConfig(worktree, directory, makeFs(files))
 
-            expect(result.credentials).toEqual({ provider: "auto" })
+            expect(result.credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
         })
     })
 
-    test.each([...providers])("loadAutocodeConfig accepts root-only global provider %s with JSONC comments and trailing commas", async (provider: (typeof providers)[number]): Promise<void> => {
+    test("uses bundled credentials for initialization, omitted policies, and generated config", async (): Promise<void> => {
+        expect(defaultAutocodeConfig.autocode.credentials.provider).toBe("text")
+        expect(DEFAULT_CREDENTIAL_PROVIDER).toBe(defaultAutocodeConfig.autocode.credentials.provider)
+        expect(validateGlobalCredentialDocument({})).toEqual(defaultAutocodeConfig.autocode.credentials)
+        expect(validateGlobalCredentialDocument({ autocode: { credentials: {} } })).toEqual(defaultAutocodeConfig.autocode.credentials)
+
+        const files: Record<string, string> = {}
+        const generated = await loadAutocodeConfig(worktree, directory, makeFs(files))
+        expect(JSON.parse(files[globalAutocodeConfigPath()])).toEqual(defaultAutocodeConfig)
+        expect(generated.credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+
+        const absentFs = makeFs({})
+        absentFs.ensureFileSync = (): void => {}
+        const initialized = await loadAutocodeConfig(worktree, directory, absentFs)
+        expect(initialized.credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+        expect(initialized.memory).toEqual(defaultAutocodeConfig.autocode.memory)
+        expect(initialized.session).toEqual(defaultAutocodeConfig.autocode.session)
+    })
+
+    test("detailed resolution uses bundled defaults without creating global config", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(details.config?.credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+            expect(details.config?.memory).toEqual(defaultAutocodeConfig.autocode.memory)
+            expect(details.config?.session).toEqual(defaultAutocodeConfig.autocode.session)
+            expect(existsSync(globalAutocodeConfigPath())).toBe(false)
+        })
+    })
+
+    test("detailed resolution traces nested global credentials and reports invalid policies", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const path = globalAutocodeConfigPath()
+            writeFileSync(path, JSON.stringify({ autocode: { credentials: { provider: "linux" } } }), { mode: 0o600 })
+            const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(details.config?.credentials).toEqual({ provider: "linux" })
+            expect(details.trace).toContainEqual({
+                target: ["credentials", "provider"],
+                action: "set",
+                origin: { file: resolve(path), path: ["autocode", "credentials", "provider"] },
+            })
+
+            writeFileSync(path, JSON.stringify({ autocode: { credentials: {} } }))
+            const defaults = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(defaults.config?.credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+            expect(defaults.trace).toContainEqual({
+                target: ["credentials", "provider"],
+                action: "clear",
+                cause: { file: resolve(path), path: ["autocode", "credentials"] },
+            })
+
+            for (const document of [{ autocode: { credentials: { provider: "invalid" } } }, { credentials: { provider: "invalid" } }]) {
+                writeFileSync(path, JSON.stringify(document))
+                const invalid = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+                expect(invalid.failure).toEqual({ kind: "invalid", file: resolve(path) })
+                expect(invalid.config).toBeUndefined()
+            }
+        })
+    })
+
+    test("validates global profile branches without placing their values in the trace", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const path = globalAutocodeConfigPath()
+            const credentials = {
+                provider: "text",
+                text: { db: { PROFILE: { connection: "db", password: canary } } },
+                windows: { ssh: { PROFILE: { host: "host" } } },
+                linux: { rest: { PROFILE: {} } },
+            }
+            const contents = JSON.stringify({ autocode: { credentials } })
+            if (process.platform === "win32") {
+                await writeSecureWindowsFile(path, contents, WINDOWS_SECURE_FILE_MAX_BYTES)
+                expect(await readSecureWindowsFile(path, WINDOWS_SECURE_FILE_MAX_BYTES)).toEqual({ status: "found", contents })
+            } else {
+                writeFileSync(path, contents, { mode: 0o600 })
+                expect(statSync(resolveOpenCodePaths().globalConfigRoot).mode & 0o777).toBe(0o700)
+                expect(statSync(path).mode & 0o777).toBe(0o600)
+            }
+            mkdirSync(join(project, ".opencode"))
+            writeFileSync(localAutocodeConfigPath(project), JSON.stringify({
+                autocode: { credentials: { provider: "invalid", text: { db: { PROFILE: { wrong: "local" } } } } },
+            }))
+            const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(details.config?.credentials).toEqual({ provider: "text" })
+            expect(JSON.stringify(details)).not.toContain(canary)
+            expect(JSON.stringify(details)).not.toContain('"wrong":"local"')
+            expect(details.candidates.find((candidate): boolean => candidate.roles.includes("global"))?.state).toBe("unreadable")
+            expect(validateGlobalCredentialDocument({ autocode: { credentials } })).toEqual({ provider: "text" })
+            const invalid = { ...credentials, windows: { db: { PROFILE: { password: canary } } } }
+            expect(() => validateGlobalCredentialDocument({ autocode: { credentials: invalid } })).toThrow(invalidGlobalPolicyMessage)
+        }, true)
+    }, process.platform === "win32" ? 70_000 : undefined)
+
+    test.skipIf(process.platform === "win32")("allows non-private global config without credential profiles", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const path = globalAutocodeConfigPath()
+            writeFileSync(path, JSON.stringify({ autocode: { credentials: { provider: "text" }, memory: { directory: "custom" } } }))
+            chmodSync(path, 0o644)
+            expect((await loadAutocodeConfig(project, project)).memory.directory).toBe("custom")
+            const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(details.config?.credentials.provider).toBe("text")
+            expect(details.candidates.find((candidate): boolean => candidate.roles.includes("global"))?.state).toBe("valid")
+        })
+    })
+
+    test("fails closed for credential branches in injected filesystems", async (): Promise<void> => {
+        const error = await loadAutocodeConfig(worktree, directory, makeFs({
+            [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { credentials: {
+                text: { db: { PROFILE: { connection: canary } } },
+            } } }),
+        })).catch((reason: unknown): unknown => reason)
+        expect(error).toBeInstanceOf(Error)
+        expect(String(error)).toContain("not securely readable")
+        expect(String(error)).not.toContain(canary)
+    })
+
+    test("preserves commas inside credential strings while accepting JSONC trailing commas", (): void => {
+        const raw = `{"autocode":{"credentials":{"text":{"db":{"PROFILE":{"connection":"db,}","password":"secret,]",},},},},},}`
+        expect(parseGlobalCredentialProfiles(raw).text?.db?.PROFILE).toEqual({ connection: "db,}", password: "secret,]" })
+    })
+
+    test.skipIf(process.platform === "win32")("rejects unsafe global files and hides malformed candidate contents", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const path = globalAutocodeConfigPath()
+            writeFileSync(path, `{"autocode":{"credentials":{"text":"${canary}"`, { mode: 0o600 })
+            const malformed = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(malformed.failure?.kind).toBe("invalid")
+            expect(JSON.stringify(malformed)).not.toContain(canary)
+            writeFileSync(path, JSON.stringify({ autocode: { credentials: {
+                text: { db: { PROFILE: { connection: canary } } },
+            } } }))
+            chmodSync(path, 0o644)
+            const unsafe = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(unsafe.failure?.kind).toBe("unreadable")
+            expect(JSON.stringify(unsafe)).not.toContain(canary)
+            const error = await loadAutocodeConfig(project, project).catch((reason: unknown): unknown => reason)
+            expect(String(error)).not.toContain(canary)
+            expect(error).toBeInstanceOf(Error)
+        })
+    })
+
+    test("global credentials override bundled defaults while local policies remain ignored", async (): Promise<void> => {
+        const local = JSON.stringify({ credentials: { provider: "linux" }, autocode: { credentials: { provider: "invalid" } } })
+        const files = {
+            [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { credentials: { provider: "windows" } } }),
+            [localAutocodeConfigPath(directory)]: local,
+        }
+        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual({ provider: "windows" })
+
+        files[globalAutocodeConfigPath()] = JSON.stringify({ autocode: { credentials: {} } })
+        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+    })
+
+    test.each([...providers])("loadAutocodeConfig accepts nested global provider %s with JSONC comments and trailing commas", async (provider: (typeof providers)[number]): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
             const fs = makeFs({
                 [globalAutocodeConfigPath()]: `{
                     // Only global config controls credential policy.
-                    "credentials": {
-                        "provider": "${provider}", /* No autocode wrapper is required. */
+                    "autocode": {
+                        "credentials": {
+                            "provider": "${provider}", /* Global policy only. */
+                        },
                     },
                 }`,
             })
@@ -950,14 +1119,14 @@ describe("credential config policy", () => {
 
     test.each([undefined, ...providers])("loadAutocodeConfig keeps global provider %s despite other config policies and merges unrelated config", async (provider: (typeof providers)[number] | undefined): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
-            const expectedProvider = provider ?? "auto"
+            const expectedProvider = provider ?? "text"
             for (const [, getPath] of ignoredSources) {
                 for (const overrideProvider of providers) {
                     for (const location of ignoredPolicyLocations) {
                         const fs = makeFs({
                             [globalAutocodeConfigPath()]: JSON.stringify({
-                                ...(provider === undefined ? {} : { credentials: { provider } }),
                                 autocode: {
+                                    ...(provider === undefined ? {} : { credentials: { provider } }),
                                     tiers: { cheap: { variant: "global" }, spy: { model: "global/spy" } },
                                 },
                                 permissions: [{ action: "external_directory", resource: "/global/*", effect: "deny" }],
@@ -1002,7 +1171,7 @@ describe("credential config policy", () => {
                 for (const credentials of ignoredCredentials) {
                     for (const location of ignoredPolicyLocations) {
                         const fs = makeFs({
-                            [globalAutocodeConfigPath()]: JSON.stringify(provider === undefined ? {} : { credentials: { provider } }),
+                            [globalAutocodeConfigPath()]: JSON.stringify(provider === undefined ? {} : { autocode: { credentials: { provider } } }),
                             [getPath()]: JSON.stringify({
                                 ...(location === "nested" ? {} : { credentials }),
                                 autocode: {
@@ -1015,7 +1184,7 @@ describe("credential config policy", () => {
 
                         const result = await loadAutocodeConfig(worktree, directory, fs)
 
-                        expect(result.credentials).toEqual({ provider: provider ?? "auto" })
+                        expect(result.credentials).toEqual({ provider: provider ?? "text" })
                         expect(result.tiers.spy).toEqual({ model: "source/spy" })
                         expect(result.externalDirectories).toEqual({ "/source/*": "ask" })
                     }
@@ -1027,7 +1196,7 @@ describe("credential config policy", () => {
     test.each(invalidCredentials)("loadAutocodeConfig rejects global %s with a sanitized error despite valid project policy", async (_label: string, credentials: unknown): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
             const files: Record<string, string> = {
-                [globalAutocodeConfigPath()]: JSON.stringify({ credentials, [canary]: canary }),
+                [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { credentials }, [canary]: canary }),
             }
             for (const [, getPath] of ignoredSources) {
                 files[getPath()] = JSON.stringify({ credentials: { provider: "plaintext" }, autocode: { credentials: { provider: "plaintext" } } })
@@ -1050,7 +1219,7 @@ describe("credential config policy", () => {
         await withCredentialFixture(async (): Promise<void> => {
             const path = getPath()
             const error = await loadAutocodeConfig(worktree, directory, makeFs({
-                [globalAutocodeConfigPath()]: JSON.stringify({ credentials: { provider: "auto" } }),
+                [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { credentials: { provider: "auto" } } }),
                 [path]: '{"credentials":',
             })).catch((error: unknown): unknown => error)
             const prefix = `autocode: malformed JSONC in ${path}: `
@@ -1061,6 +1230,15 @@ describe("credential config policy", () => {
         })
     })
 
+    test("malformed JSONC errors do not expose credential values", async (): Promise<void> => {
+        const secret = "malformed-credential-secret"
+        const error = await loadAutocodeConfig(worktree, directory, makeFs({
+            [globalAutocodeConfigPath()]: `{"autocode":{"credentials":{"text":{"db":{"DATABASE":{"password":"${secret}"}}}}} unexpected`,
+        })).catch((reason: unknown): unknown => reason)
+        expect(error).toBeInstanceOf(Error)
+        expect(String(error)).not.toContain(secret)
+    })
+
     test.each([...providers])("loadAutocodeConfig keeps pinned global provider %s and unrelated merges despite malformed credentials elsewhere", async (provider: (typeof providers)[number]): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
             for (const [, getPath] of ignoredSources) {
@@ -1068,8 +1246,8 @@ describe("credential config policy", () => {
                     const credentials = { provider: "native", path: canary, helper: canary }
                     const fs = makeFs({
                         [globalAutocodeConfigPath()]: JSON.stringify({
-                            credentials: { provider },
                             autocode: {
+                                credentials: { provider },
                                 tiers: { cheap: { variant: "global" }, spy: { model: "global/spy" } },
                             },
                             permissions: [{ action: "external_directory", resource: "/global/*", effect: "deny" }],
@@ -1097,7 +1275,7 @@ describe("credential config policy", () => {
         })
     })
 
-    test.each(autocodeBranches)("loadAutocodeConfig keeps root credentials alongside %s and preserves unrelated merges", async (_label: string, autocode: Record<string, unknown>, expectedTiers: Partial<Record<ModelTier, TierConfig>>): Promise<void> => {
+    test.each(autocodeBranches)("loadAutocodeConfig keeps nested credentials alongside %s and preserves unrelated merges", async (_label: string, autocode: Record<string, unknown>, expectedTiers: Partial<Record<ModelTier, TierConfig>>): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
             for (const provider of providers) {
                 const fs = makeFs({
@@ -1111,10 +1289,10 @@ describe("credential config policy", () => {
                         permissions: [{ action: "external_directory", resource: "/opencode/*", effect: "allow" }],
                     }),
                     [globalAutocodeConfigPath()]: JSON.stringify({
-                        credentials: { provider },
                         autocode: {
+                            credentials: { provider },
                             sandbox: { sync_method: "copy", distro: { cache_path: "/global/cache", expire: "never" } },
-                            skills: { freeze: true },
+                            skills: {},
                             ...autocode,
                         },
                         permissions: [{ action: "external_directory", resource: "/global/*", effect: "deny" }],
@@ -1134,39 +1312,73 @@ describe("credential config policy", () => {
                 expect(result.credentials).toEqual({ provider })
                 expect(result.tiers).toEqual({ cheap: { model: "opencode/cheap", variant: "project" }, ...expectedTiers })
                 expect(result.sandbox).toEqual({ sync_method: "reflink", distro_cache_path: "/global/cache", distro_expire: "never" })
-                expect(result.skills).toEqual({ freeze: true })
                 expect(result.externalDirectories).toEqual({ "/opencode/*": "allow", "/global/*": "deny", "/project/*": "ask" })
             }
         })
     })
 
-    test.each([undefined, ...providers])("loadAutocodeConfig rejects nested global credentials with root provider %s using fixed migration guidance", async (provider: (typeof providers)[number] | undefined): Promise<void> => {
+    test.each([undefined, ...providers])("loadAutocodeConfig supports legacy global credentials with nested provider %s", async (provider: (typeof providers)[number] | undefined): Promise<void> => {
         await withCredentialFixture(async (): Promise<void> => {
-            const nestedCredentials: unknown[] = [{}, ...providers.map((provider): unknown => ({ provider })), ...invalidCredentials.map(([, credentials]): unknown => credentials)]
-            for (const credentials of nestedCredentials) {
-                const error = await loadAutocodeConfig(worktree, directory, makeFs({
+            for (const legacyProvider of providers) {
+                const result = await loadAutocodeConfig(worktree, directory, makeFs({
                     [globalAutocodeConfigPath()]: JSON.stringify({
-                        ...(provider === undefined ? {} : { credentials: { provider } }),
-                        autocode: { credentials },
+                        credentials: { provider: legacyProvider },
+                        autocode: provider === undefined ? {} : { credentials: { provider } },
                         [canary]: canary,
                     }),
                     [localAutocodeConfigPath(directory)]: JSON.stringify({ credentials: { provider: "plaintext" }, autocode: { credentials: { provider: "plaintext" } } }),
-                })).catch((error: unknown): unknown => error)
-
-                expect(error).toBeInstanceOf(Error)
-                expect((error as Error).message).toBe(nestedGlobalPolicyMessage)
-                expect((error as Error).message).not.toContain(canary)
-                expect((error as Error).message).not.toContain("malformed JSONC")
-                expect((error as Error).message).not.toContain(globalAutocodeConfigPath())
+                }))
+                expect(result.credentials).toEqual({ provider: provider ?? legacyProvider })
             }
         })
     })
 
-    test.each([...providers])("loadAutocodeConfig reads exact root-only provider %s from an owned real global autocode.jsonc", async (provider: (typeof providers)[number]): Promise<void> => {
+    test.each(invalidCredentials)("rejects invalid legacy global %s without exposing its contents", async (_label: string, credentials: unknown): Promise<void> => {
+        const error = await loadAutocodeConfig(worktree, directory, makeFs({
+            [globalAutocodeConfigPath()]: JSON.stringify({ credentials, autocode: {} }),
+        })).catch((error: unknown): unknown => error)
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toBe(invalidGlobalPolicyMessage)
+        expect((error as Error).message).not.toContain(canary)
+    })
+
+    test.each(invalidCredentials)("ignores invalid legacy global %s when nested policy exists", async (_label: string, credentials: unknown): Promise<void> => {
+        for (const nested of [{ provider: "windows" }, {}]) {
+            const result = await loadAutocodeConfig(worktree, directory, makeFs({
+                [globalAutocodeConfigPath()]: JSON.stringify({ credentials, autocode: { credentials: nested } }),
+            }))
+            expect(result.credentials).toEqual(Object.keys(nested).length ? nested : defaultAutocodeConfig.autocode.credentials)
+        }
+    })
+
+    test("rejects invalid nested policy despite valid legacy policy without exposing contents", async (): Promise<void> => {
+        const error = await loadAutocodeConfig(worktree, directory, makeFs({
+            [globalAutocodeConfigPath()]: JSON.stringify({ credentials: { provider: "windows" }, autocode: { credentials: { provider: canary } } }),
+        })).catch((error: unknown): unknown => error)
+        expect(error).toBeInstanceOf(Error)
+        expect((error as Error).message).toBe(invalidGlobalPolicyMessage)
+        expect((error as Error).message).not.toContain(canary)
+    })
+
+    test("detailed resolution traces legacy credentials at their actual global path", async (): Promise<void> => {
+        await withCredentialFixture(async (project: string): Promise<void> => {
+            const path = globalAutocodeConfigPath()
+            writeFileSync(path, JSON.stringify({ credentials: { provider: "windows" } }), { mode: 0o600 })
+            const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(details.config?.credentials).toEqual({ provider: "windows" })
+            expect(details.trace).toContainEqual({
+                target: ["credentials", "provider"],
+                action: "set",
+                origin: { file: resolve(path), path: ["credentials", "provider"] },
+            })
+        })
+    })
+
+    test.each([...providers])("loadAutocodeConfig reads exact nested provider %s from an owned real global autocode.jsonc", async (provider: (typeof providers)[number]): Promise<void> => {
         await withCredentialFixture(async (projectDirectory: string): Promise<void> => {
-            const contents = provider === "auto" ? '{"credentials":{"provider":"auto"}}' : `{"credentials":{"provider":"${provider}"}}`
+            const contents = `{"autocode":{"credentials":{"provider":"${provider}"}}}`
             const configPath = globalAutocodeConfigPath()
-            writeFileSync(configPath, contents, "utf-8")
+            writeFileSync(configPath, contents, { encoding: "utf-8", mode: 0o600 })
 
             expect(readFileSync(configPath)).toEqual(Buffer.from(contents, "utf-8"))
             expect(resolveOpenCodePaths().globalAutocodeConfigPath).toBe(configPath)

@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 import { Buffer } from "node:buffer"
 import { realpathSync, writeSync } from "node:fs"
 import { resolve } from "node:path"
@@ -6,8 +5,11 @@ import type { Readable } from "node:stream"
 import { fileURLToPath } from "node:url"
 import { TextDecoder, types } from "node:util"
 import { writePlaintextProfile } from "./credentials/provision"
+import { createGuardedCliDependencies, GUARDED_ERROR_MESSAGES, GuardedCliError, runGuardedCredentialsCli } from "./credentials/guarded-cli"
 import { createCredentialListingErrorResponse, formatCredentialListing } from "./credentials/listing"
 import { createRuntimeCredentialResolver } from "./credentials/runtime"
+import { inventoryWindowsSplitProfiles } from "./credentials/windows-split-inventory"
+import { deleteGuardedWindowsSplitProfile, setGuardedWindowsSplitProfile, type WindowsSplitExpectedRevisions, type WindowsSplitProvisionResult } from "./credentials/windows-split-provision"
 import {
     CredentialError,
     MAX_CREDENTIAL_ENVELOPE_BYTES,
@@ -19,8 +21,10 @@ import {
 import { validateCredentialProfile } from "./credentials/validation"
 import {
     getWindowsCredentialIdentity,
-    writeWindowsProfile,
+    getWindowsProfilePin,
+    type writeWindowsProfile,
     type WindowsCredentialIdentity,
+    type WindowsProfilePin,
 } from "./credentials/windows"
 import { buildEnvVarName, normalizeEnvKey } from "./utils/envkey"
 
@@ -43,13 +47,17 @@ export interface CredentialsCliDependencies {
     env?: Readonly<Record<string, string | undefined>>
     platform?: NodeJS.Platform
     getWindowsCredentialIdentity?: typeof getWindowsCredentialIdentity
+    getWindowsProfilePin?: typeof getWindowsProfilePin
+    inventoryWindowsSplitProfiles?: typeof inventoryWindowsSplitProfiles
+    setGuardedWindowsSplitProfile?: typeof setGuardedWindowsSplitProfile
+    deleteGuardedWindowsSplitProfile?: typeof deleteGuardedWindowsSplitProfile
     writeWindowsProfile?: typeof writeWindowsProfile
     writePlaintextProfile?: typeof writePlaintextProfile
     credentialResolver?: CredentialResolver
 }
 
-type CliErrorReason = "usage" | "tty" | "sid" | "aborted"
-type WriteProvider = "windows" | "text"
+type CliErrorReason = "usage" | "tty" | "interactive" | "sid" | "aborted" | "stale" | "legacy" | "rollback" | "partial" | "unknown" | "confirmation"
+type WriteProvider = "windows" | "linux" | "text"
 
 interface WriteCommand {
     command: "set" | "import-env"
@@ -72,8 +80,15 @@ const FAILURE_MESSAGE = "Credential setup failed."
 const CLI_ERROR_MESSAGES: Readonly<Record<CliErrorReason, string>> = {
     usage: "Invalid credentials command or options. Use --help.",
     tty: "Hidden input requires stdin and prompt output TTYs with working raw-mode support. Use --stdin instead.",
+    interactive: "Guarded changes require stdin and prompt output TTYs with working raw-mode support.",
     sid: "Windows writes require a nonempty --expected-sid matching the current token.",
     aborted: "Credential setup aborted.",
+    stale: "Credential profile changed; review and retry.",
+    legacy: "A legacy Windows credential conflicts with this profile; no changes were made.",
+    rollback: "Credential write failed; the native change was rolled back.",
+    partial: "Credential change is partial; inspect both stores before retrying.",
+    unknown: "Credential change outcome is unknown; inspect both stores before retrying.",
+    confirmation: "Replacing a Windows profile requires interactive confirmation; --stdin cannot be used.",
 }
 const CREDENTIAL_ERROR_MESSAGES: Readonly<Record<CredentialErrorCode, string>> = {
     locked: "Credential store is locked.",
@@ -88,19 +103,47 @@ const CREDENTIAL_ERROR_MESSAGES: Readonly<Record<CredentialErrorCode, string>> =
     unsupported: "Credential setup or identity assertion is unsupported on this platform.",
 }
 const HELP = `Usage:
-  autocode-credentials identity
-  autocode-credentials list
-  autocode-credentials set --provider windows|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID [--stdin]
-  autocode-credentials import-env --provider windows|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID --expected-sid SID
+  autocode credentials identity
+  autocode credentials list
+  autocode credentials inspect
+  autocode credentials create|update|delete --kind ssh|db|rest --key ID [--expected-sid SID]
+  autocode credentials delete --provider windows --kind ssh|db|rest --key ID --expected-sid SID
+  autocode credentials provider-policy [set windows|linux|text | reset]
+  autocode credentials set --provider windows|linux|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID [--expected-sid SID] [--stdin]
+  autocode credentials import-env --provider windows|linux|text|windows-credential-manager|plaintext --kind ssh|db|rest --key ID [--expected-sid SID]
 
+identity shows the Windows service account and SID; list shows available credential profiles.
+inspect shows UI profile metadata without stored field values.
+create, update, delete, and provider-policy changes require interactive review and confirmation.
+create and update accept hidden JSON fields; update uses {"field":{"op":"keep"|"clear"|"set","value":"..."}}.
+Omit value for keep and clear. Creation uses {"field":"value"}.
+Text set and import-env overwrite existing profiles without guarded create/update checks and write legacy records.
+Legacy Windows records may be shadowed by newer Windows credential pairs.
+Guarded create, update, and delete require a writable profile service; unavailable stores are not modified.
+Guarded text writes use the global configuration on supported platforms.
+Windows set and import-env use guarded split storage; replacing a profile requires interactive confirmation.
+Windows set --stdin cannot replace an existing profile.
+Explicit Windows delete requires interactive confirmation; split-store writes are not atomic.
+The new text layout stores fields in global autocode.credentials.text.KIND.ID.
+The new Windows layout stores username and password natively and other fields in global autocode.credentials.windows.KIND.ID.
 Windows writes require --expected-sid, checked before input and again at write time.
-For non-Windows plaintext writes, omit --expected-sid. Linux native setup is not supported.
+For non-Windows plaintext writes, omit --expected-sid. Linux set and import-env are unsupported.
+Guarded Linux create, update, and delete use Secret Service without plaintext fallback.
 set prompts every field with hidden input; empty terminal fields are omitted.
 --stdin accepts a raw UTF-8 profile JSON object, at most 65,536 bytes.
 import-env reads only the selected profile's exact AUTOCODE environment keys.
 stdin and environment input preserve explicit empty strings.
 ${PLAINTEXT_WARNING}
 ${CONTEXT_GUIDANCE}
+`
+const AUTOCODE_HELP = `Usage:
+  autocode --help
+  autocode credentials --help
+
+Commands:
+  credentials  List and manage credential profiles.
+
+AutoCode also runs as an OpenCode plugin.
 `
 const PROFILE_FIELDS: Readonly<Record<CredentialKind, readonly { name: string; label: string }[]>> = {
     ssh: [
@@ -127,6 +170,7 @@ const PROFILE_FIELDS: Readonly<Record<CredentialKind, readonly { name: string; l
 function parseCommand(args: readonly string[]): WriteCommand | "identity" | "list" | "help" {
     const command = args[0]
     const knownCommand = command === "identity" || command === "list" || command === "set" || command === "import-env"
+        || command === "inspect" || command === "create" || command === "update" || command === "delete" || command === "provider-policy"
     if ((args.length === 1 && (command === "--help" || command === "-h"))
         || (args.length === 2 && knownCommand && (args[1] === "--help" || args[1] === "-h"))) {
         return "help"
@@ -165,7 +209,7 @@ function parseCommand(args: readonly string[]): WriteCommand | "identity" | "lis
         : selectedProvider === "plaintext" ? "text" : selectedProvider
     const kind = flags.get("--kind")
     const key = flags.get("--key")
-    if ((provider !== "windows" && provider !== "text")
+    if ((provider !== "windows" && provider !== "linux" && provider !== "text")
         || (kind !== "ssh" && kind !== "db" && kind !== "rest") || key === undefined) {
         throw new CliError("usage")
     }
@@ -185,6 +229,12 @@ function errorMessage(error: unknown): string {
             const reason: unknown = Object.getOwnPropertyDescriptor(error, "reason")?.value
             if (typeof reason === "string" && Object.hasOwn(CLI_ERROR_MESSAGES, reason)) {
                 return CLI_ERROR_MESSAGES[reason as CliErrorReason]
+            }
+        }
+        if (error instanceof GuardedCliError) {
+            const code: unknown = Object.getOwnPropertyDescriptor(error, "code")?.value
+            if (typeof code === "string" && Object.hasOwn(GUARDED_ERROR_MESSAGES, code)) {
+                return GUARDED_ERROR_MESSAGES[code as keyof typeof GUARDED_ERROR_MESSAGES]
             }
         }
         if (error instanceof CredentialError) {
@@ -323,6 +373,53 @@ async function readStdinProfile(input: CredentialsCliInput): Promise<unknown> {
     }
 }
 
+export async function readGuardedLine(input: CredentialsCliInput, output: CredentialsCliOutput, prompt: string): Promise<string> {
+    const setRawMode = input.setRawMode
+    if (input.isTTY !== true || output.isTTY !== true || typeof setRawMode !== "function") throw new CliError("interactive")
+    const previousRawMode = input.isRaw === true
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+    let value = ""
+    let totalBytes = 0
+    input.pause()
+    try {
+        setRawMode.call(input, true)
+        if (input.isRaw !== true) throw new CliError("interactive")
+        output.write(prompt)
+        await consumeInput(input, (chunk: unknown): boolean => {
+            const bytes = inputBytes(chunk)
+            totalBytes += bytes.byteLength
+            if (totalBytes > MAX_CREDENTIAL_ENVELOPE_BYTES) throw new CredentialError("too_large")
+            const text = decodeUtf8(decoder, bytes, true)
+            for (let index = 0; index < text.length;) {
+                const codePoint = text.codePointAt(index)
+                if (codePoint === undefined) break
+                const character = String.fromCodePoint(codePoint)
+                index += character.length
+                if (character === "\r" || character === "\n") {
+                    if (text.slice(index) !== "" && !(character === "\r" && text.slice(index) === "\n")) throw new CredentialError("invalid")
+                    return true
+                }
+                if (character === "\x03" || character === "\x04" || character === "\x1a") throw new CliError("aborted")
+                if (character === "\b" || character === "\x7f") {
+                    const last = value.charCodeAt(value.length - 1)
+                    value = value.slice(0, Math.max(0, value.length - (last >= 0xdc00 && last <= 0xdfff ? 2 : 1)))
+                } else if (/[\x00-\x1f\x7f-\x9f]/u.test(character)) throw new CredentialError("invalid")
+                else value += character
+            }
+            return false
+        })
+        decodeUtf8(decoder)
+        output.write("\n")
+        return value
+    } finally {
+        try {
+            input.pause()
+        } finally {
+            setRawMode.call(input, previousRawMode)
+        }
+    }
+}
+
 async function readHiddenProfile(
     kind: CredentialKind,
     input: CredentialsCliInput,
@@ -439,6 +536,9 @@ async function preflightWrite(
     identity: typeof getWindowsCredentialIdentity,
     output: CredentialsCliOutput,
 ): Promise<void> {
+    if (command.provider === "linux") {
+        throw new CredentialError("unsupported")
+    }
     if (platform === "win32" || command.provider === "windows") {
         output.write(`${CONTEXT_GUIDANCE}\n`)
     }
@@ -456,6 +556,54 @@ async function preflightWrite(
     if (current.sid !== command.expectedSid) throw new CredentialError("denied")
 }
 
+interface WindowsSplitReview {
+    pin: WindowsProfilePin
+    expected: WindowsSplitExpectedRevisions
+    exists: boolean
+}
+
+async function reviewWindowsSplit(
+    command: WriteCommand, dependencies: CredentialsCliDependencies,
+): Promise<WindowsSplitReview> {
+    const pin = await (dependencies.getWindowsProfilePin ?? getWindowsProfilePin)(command.expectedSid)
+    if (pin.sid !== command.expectedSid || !/^S-\d+(?:-\d+)+$/.test(pin.sid)
+        || !/^[0-9A-F]{16}$/.test(pin.authenticationId)) throw new CredentialError("denied")
+    const inventory = await (dependencies.inventoryWindowsSplitProfiles ?? inventoryWindowsSplitProfiles)(pin)
+    if (inventory.status !== "ok") throw new CliError("stale")
+    const entry = inventory.profiles.find((item): boolean => item.kind === command.kind && item.id === command.id)
+    if (entry?.status === "legacy-conflict") throw new CliError("legacy")
+    return { pin, expected: { configRevision: inventory.configRevision, nativeStamp: entry?.nativeStamp ?? "missing" }, exists: entry !== undefined }
+}
+
+function checkWindowsSplitResult(result: WindowsSplitProvisionResult): void {
+    let status: WindowsSplitProvisionResult["status"]
+    try {
+        status = result.status
+    } catch {
+        throw new CliError("unknown")
+    }
+    switch (status) {
+        case "written": return
+        case "stale": throw new CliError("stale")
+        case "legacy-conflict": throw new CliError("legacy")
+        case "rolled-back": throw new CliError("rollback")
+        case "partial": throw new CliError("partial")
+        case "unknown": throw new CliError("unknown")
+        case "failed": throw new CredentialError("failed")
+        default: throw new CliError("unknown")
+    }
+}
+
+async function runWindowsSplitMutation(action: () => Promise<WindowsSplitProvisionResult>): Promise<void> {
+    let result: WindowsSplitProvisionResult
+    try {
+        result = await action()
+    } catch {
+        throw new CliError("unknown")
+    }
+    checkWindowsSplitResult(result)
+}
+
 export async function runCredentialsCli(
     args: readonly string[],
     dependencies: CredentialsCliDependencies = {},
@@ -465,6 +613,34 @@ export async function runCredentialsCli(
         const stdout = dependencies.stdout ?? terminalOutput(process.stdout)
         const stderr = dependencies.stderr ?? terminalOutput(process.stderr)
         errorOutput = stderr
+        if (args[0] === "delete" && args.includes("--provider")) {
+            const command = parseCommand(["set", ...args.slice(1)])
+            if (typeof command !== "object" || command.provider !== "windows" || command.stdin) throw new CliError("usage")
+            await preflightWrite(command, dependencies.platform ?? process.platform,
+                dependencies.getWindowsCredentialIdentity ?? getWindowsCredentialIdentity, stderr)
+            const review = await reviewWindowsSplit(command, dependencies)
+            if (!review.exists) throw new CredentialError("missing")
+            const promptOutput = dependencies.promptOutput ?? stderr
+            promptOutput.write("Windows profile exists; deletion affects split storage and is not atomic.\n")
+            if (await readGuardedLine(dependencies.stdin ?? process.stdin, promptOutput, "Type yes to confirm: ") !== "yes") {
+                throw new CliError("aborted")
+            }
+            await runWindowsSplitMutation(() => (dependencies.deleteGuardedWindowsSplitProfile ?? deleteGuardedWindowsSplitProfile)(
+                command.kind, command.id, review.pin, review.expected))
+            stdout.write("Credential profile deleted.\n")
+            return 0
+        }
+        const guarded = ["inspect", "create", "update", "delete", "provider-policy"]
+        if (guarded.includes(args[0]) && !(args.length === 2 && (args[1] === "--help" || args[1] === "-h"))) {
+            const promptOutput = dependencies.promptOutput ?? stderr
+            await runGuardedCredentialsCli(args, createGuardedCliDependencies(
+                dependencies.platform ?? process.platform,
+                (text: string): void => stdout.write(text),
+                (text: string): void => promptOutput.write(text),
+                (text: string): Promise<string> => readGuardedLine(dependencies.stdin ?? process.stdin, promptOutput, text),
+            ))
+            return 0
+        }
         const command = parseCommand(args)
         if (command === "help") {
             stdout.write(HELP)
@@ -494,6 +670,16 @@ export async function runCredentialsCli(
         }
 
         await preflightWrite(command, platform, identity, stderr)
+        const review = command.provider === "windows"
+            ? await reviewWindowsSplit(command, dependencies) : undefined
+        if (review?.exists) {
+            const promptOutput = dependencies.promptOutput ?? stderr
+            promptOutput.write("Windows profile exists; replacement affects split storage and is not atomic.\n")
+            if (command.stdin) throw new CliError("confirmation")
+            if (await readGuardedLine(dependencies.stdin ?? process.stdin, promptOutput, "Type yes to confirm: ") !== "yes") {
+                throw new CliError("aborted")
+            }
+        }
         if (command.provider === "text") stderr.write(`${PLAINTEXT_WARNING}\n`)
         let profile: unknown
         if (command.command === "import-env") {
@@ -507,8 +693,11 @@ export async function runCredentialsCli(
         const validation = validateCredentialProfile(command.kind, profile)
         if (validation.status !== "found") throw new CredentialError("incomplete")
         const options = { expectedSid: command.expectedSid }
-        if (command.provider === "windows") {
-            await (dependencies.writeWindowsProfile ?? writeWindowsProfile)(command.kind, command.id, validation.profile, options)
+        if (review !== undefined) {
+            const promptOutput = dependencies.promptOutput ?? stderr
+            if (!review.exists) promptOutput.write("Windows profile does not exist; it will be created.\n")
+            await runWindowsSplitMutation(() => (dependencies.setGuardedWindowsSplitProfile ?? setGuardedWindowsSplitProfile)(
+                command.kind, command.id, validation.profile, review.pin, review.expected))
         } else {
             await (dependencies.writePlaintextProfile ?? writePlaintextProfile)(command.kind, command.id, validation.profile, options)
         }
@@ -524,8 +713,29 @@ export async function runCredentialsCli(
     }
 }
 
+export async function runAutocodeCli(
+    args: readonly string[],
+    dependencies: CredentialsCliDependencies = {},
+): Promise<number> {
+    if (args[0] === "credentials") {
+        return runCredentialsCli(args.length === 1 ? ["--help"] : args.slice(1), dependencies)
+    }
+    try {
+        if (args.length === 0 || (args.length === 1 && (args[0] === "--help" || args[0] === "-h"))) {
+            (dependencies.stdout ?? terminalOutput(process.stdout)).write(AUTOCODE_HELP)
+            return 0
+        }
+        (dependencies.stderr ?? terminalOutput(process.stderr)).write("Invalid autocode command or options. Use autocode --help.\n")
+    } catch {
+        return 1
+    }
+    return 1
+}
+
 function isDirectEntry(): boolean {
     try {
+        if (process.execArgv.some((arg): boolean => arg === "-e" || arg === "--eval" || arg.startsWith("--eval=")
+            || arg === "-p" || arg === "--print" || arg.startsWith("--print=") || /^-[a-z]*[ep]/.test(arg))) return false
         const entry = process.argv[1]
         if (entry === undefined) return false
         const entryPath = entry.startsWith("file:") ? fileURLToPath(new URL(entry)) : resolve(entry)
@@ -540,5 +750,5 @@ function isDirectEntry(): boolean {
 }
 
 if (isDirectEntry()) {
-    process.exitCode = await runCredentialsCli(process.argv.slice(2))
+    process.exitCode = await runAutocodeCli(process.argv.slice(2))
 }

@@ -48,7 +48,7 @@ describe("directory transport", () => {
             patches: [{ op: "update-rule", index: 2, resource: "/external/**", effect: "ask" }] })
     })
     test("validates and maps default metadata independently of effective values", async () => {
-        let defaults: unknown = { syncMethod: "auto", skillsFreeze: false, memoryDirectory: "relative", credentialsProvider: "auto",
+        let defaults: unknown = { syncMethod: "auto", memoryDirectory: "relative", credentialsProvider: "auto",
             distroCachePathHint: "Execution home or working directory + synthetic/cache",
             distroExpireByMethod: { copy: 123, otherwise: null } }
         const transport = createSdkTransport({
@@ -68,7 +68,6 @@ describe("directory transport", () => {
         expect(result.value.scopes[0].settings.memoryDirectory).toMatchObject({
             state: "inherited", effective: "inherited", defaultValue: "relative",
         })
-        expect(result.value.scopes[0].settings.skillsFreeze?.defaultValue).toBe(false)
         expect(result.value.scopes[0].settings.distroCachePath).toMatchObject({
             state: "inherited", effective: "configured-cache",
             conditionalCachePathDefault: "Execution home or working directory + synthetic/cache",
@@ -76,7 +75,7 @@ describe("directory transport", () => {
         expect(result.value.scopes[0].settings.distroCachePath?.defaultValue).toBeUndefined()
         expect(result.value.scopes[0].settings.distroExpire?.defaultValue).toBeUndefined()
         expect(result.value.scopes[0].settings.distroExpire?.conditionalExpiryDefault).toEqual({ copy: 123, otherwise: null })
-        defaults = { skillsFreeze: "false" }
+        defaults = { memoryDirectory: false }
         expect((await transport.readSettings()).ok).toBe(false)
         defaults = { distroExpireByMethod: { copy: -1, otherwise: null } }
         expect((await transport.readSettings()).ok).toBe(false)
@@ -168,14 +167,14 @@ describe("directory transport", () => {
         const response = { status: 200, body: JSON.stringify({
             scopes: [{ id: "scope", file: "/project/config", scopeRoot: "/project", roles: ["active"],
                 values: [], externalDirectory: [], permissionCount: 0, revision: "revision", state: "valid",
-                selectableProviders: ["", "  ", "ready"], invalidPaths: [["autocode", "skills", "freeze"]] }],
+                selectableProviders: ["", "  ", "ready"], invalidPaths: [["autocode", "memory", "directory"]] }],
             effective: { values: [], externalDirectory: [] },
         }) }
         const transport = createSdkTransport({
             serviceRequest: async (request: GuestRequest): Promise<typeof response> => { requests.push(request); return response },
         }, "/project")
         const first = await transport.readSettings()
-        expect(first.ok && first.value.scopes[0].settings.skillsFreeze?.state).toBe("invalid")
+        expect(first.ok && first.value.scopes[0].settings.memoryDirectory?.state).toBe("invalid")
         expect(first.ok && first.value.scopes[0].selectableProviders).toEqual(["ready"])
         expect((await transport.writeSetting({ scopeId: "scope", revision: "revision",
             change: { kind: "scalar", key: "tierSelector", op: "set", value: "" } })).ok).toBe(false)
@@ -187,11 +186,11 @@ describe("directory transport", () => {
             change: { kind: "tier", map: { kind: "provider", provider: "ready" }, tier: "spy", field: "model", op: "set", value: "open/model" } })).ok).toBe(true)
         await transport.readSettings()
         expect((await transport.writeSetting({ scopeId: "scope", revision: "revision",
-            change: { kind: "scalar", key: "skillsFreeze", op: "remove" } })).ok).toBe(true)
+            change: { kind: "scalar", key: "memoryDirectory", op: "remove" } })).ok).toBe(true)
         const patches = requests.filter((request): boolean => request.method === "PATCH").map((request) => JSON.parse(String(request.body)).patches)
         expect(patches).toEqual([
             [{ op: "set", path: ["autocode", "tiers", "ready", "spy", "model"], value: "open/model" }],
-            [{ op: "remove", path: ["autocode", "skills", "freeze"] }],
+            [{ op: "remove", path: ["autocode", "memory", "directory"] }],
         ])
     })
 
@@ -268,9 +267,8 @@ describe("directory transport", () => {
             { kind: "scalar", key: "syncMethod", op: "set", value: "overlayfs" },
             { kind: "scalar", key: "distroCachePath", op: "set", value: "cache" },
             { kind: "scalar", key: "distroExpire", op: "set", value: 42 },
-            { kind: "scalar", key: "skillsFreeze", op: "set", value: false },
             { kind: "scalar", key: "memoryDirectory", op: "remove" },
-            { kind: "scalar", key: "credentialsProvider", op: "set", value: "auto" },
+            { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" },
             { kind: "scalar", key: "tierSelector", op: "set", value: "ready" },
             { kind: "tier", map: { kind: "direct" }, tier: "context", field: "variant", op: "remove" },
         ] as const
@@ -283,12 +281,47 @@ describe("directory transport", () => {
             { op: "set", path: ["autocode", "sandbox", "sync_method"], value: "overlayfs" },
             { op: "set", path: ["autocode", "sandbox", "distro", "cache_path"], value: "cache" },
             { op: "set", path: ["autocode", "sandbox", "distro", "expire"], value: 42 },
-            { op: "set", path: ["autocode", "skills", "freeze"], value: false },
             { op: "remove", path: ["autocode", "memory", "directory"] },
-            { op: "set", path: ["credentials", "provider"], value: "auto" },
+            { op: "set", path: ["autocode", "credentials", "provider"], value: "text" },
             { op: "set", path: ["autocode", "tier"], value: "ready" },
             { op: "remove", path: ["autocode", "tiers", "context", "variant"] },
         ])
+    })
+
+    test("maps nested credential provenance and limits policy writes to global scope", async () => {
+        const requests: GuestRequest[] = []
+        const path = ["autocode", "credentials", "provider"]
+        const source = { file: "/global/autocode.jsonc", path, scopeId: "global" }
+        const response = { status: 200, body: JSON.stringify({
+            scopes: [
+                { id: "global", file: source.file, scopeRoot: "/global", roles: ["global"],
+                    values: [{ path, value: "windows" }], externalDirectory: [], permissionCount: 0, revision: "g", state: "valid" },
+                { id: "project", file: "/project/autocode.jsonc", scopeRoot: "/project", roles: ["active"],
+                    values: [], externalDirectory: [], permissionCount: 0, revision: "p", state: "valid" },
+            ],
+            effective: { values: [{ path, value: "windows", source, overridden: [] }], externalDirectory: [] },
+        }) }
+        const transport = createSdkTransport({
+            serviceRequest: async (request: GuestRequest): Promise<typeof response> => { requests.push(request); return response },
+        }, "/project")
+        const result = await transport.readSettings()
+        if (!result.ok) throw new Error("Settings unavailable")
+        expect(result.value.scopes[0].settings.credentialsProvider).toMatchObject({
+            state: "local", raw: "windows", effective: "windows", sourceOrigin: source,
+        })
+        expect(result.value.scopes[1].settings.credentialsProvider).toMatchObject({
+            state: "inherited", effective: "windows", sourceOrigin: source,
+        })
+        for (const change of [
+            { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" },
+            { kind: "scalar", key: "credentialsProvider", op: "remove" },
+        ] as const) {
+            expect((await transport.writeSetting({ scopeId: "project", revision: "p", change })).ok).toBe(false)
+            expect((await transport.writeSetting({ scopeId: "global", revision: "g", change })).ok).toBe(true)
+            await transport.readSettings()
+        }
+        expect(requests.filter((request): boolean => request.method === "PATCH").map((request) => JSON.parse(String(request.body)).patches))
+            .toEqual([[{ op: "set", path, value: "text" }], [{ op: "remove", path }]])
     })
 
     test("distinguishes same-file alternate paths, unattributed defaults, and cleared values", async () => {
@@ -584,14 +617,14 @@ describe("credential transport", () => {
         expect(JSON.stringify(result.value)).not.toContain("synthetic-hidden")
     })
 
-    test("maps only allowed SSH and DB values and discards password fields", async () => {
+    test("maps only allowed SSH and DB values and discards secrets and connections", async () => {
         const data = structuredClone(listing)
         Object.assign(data.data.profiles[1], {
             values: { host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
                 password: "ssh-password-canary", keypass: "ssh-keypass-canary" },
         })
         Object.assign(data.data.profiles[2], {
-            values: { connection: "postgres://localhost/db", username: "db-user", password: "db-password-canary" },
+            values: { connection: "postgres://user:connection-canary@localhost/db", username: "db-user", password: "db-password-canary" },
         })
         const transport = createSdkTransport({
             serviceRequest: async () => ({ status: 200, body: JSON.stringify(data) }),
@@ -601,15 +634,15 @@ describe("credential transport", () => {
         expect(result.value.profiles[1].values).toEqual({
             host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
         })
-        expect(result.value.profiles[2].values).toEqual({ connection: "postgres://localhost/db", username: "db-user" })
-        for (const secret of ["ssh-password-canary", "ssh-keypass-canary", "db-password-canary"]) {
+        expect(result.value.profiles[2].values).toEqual({ username: "db-user" })
+        for (const secret of ["ssh-password-canary", "ssh-keypass-canary", "db-password-canary", "connection-canary"]) {
             expect(JSON.stringify(result.value)).not.toContain(secret)
         }
     })
 
     test("rejects malformed DB display values", async () => {
         const data = structuredClone(listing)
-        Object.assign(data.data.profiles[2], { values: { connection: 42 } })
+        Object.assign(data.data.profiles[2], { values: { username: 42 } })
         const transport = createSdkTransport({
             serviceRequest: async () => ({ status: 200, body: JSON.stringify(data) }),
         }, null)
@@ -674,7 +707,7 @@ describe("credential transport", () => {
         expect((await transport.readProfiles()).ok).toBe(false)
     })
 
-    test("never authorizes Linux writes when listing incorrectly claims they are writable", async () => {
+    test("authorizes revision-checked Linux writes when the service reports a writer", async () => {
         const malformed = structuredClone(listing)
         Object.assign(malformed.data.providers[1], { readOnly: false })
         Object.assign(malformed.data.profiles[1], { readOnly: false, revision: "synthetic-revision" })
@@ -682,20 +715,40 @@ describe("credential transport", () => {
         const transport = createSdkTransport({
             serviceRequest: async (request: GuestRequest) => {
                 requests.push(request)
-                return { status: 200, body: JSON.stringify(malformed) }
+                return { status: 200, body: JSON.stringify(request.method === "GET" ? malformed : { ok: true, data: {} }) }
             },
         }, null)
         const result = await transport.readProfiles()
         if (!result.ok) throw new Error("Listing unavailable")
         expect(result.value.providers?.find((item) => item.provider === "linux")).toMatchObject({
-            writable: false, issues: [{ code: "read-only" }],
+            writable: true, issues: [],
         })
-        expect(result.value.profiles[1]).toMatchObject({ writable: false, issues: [{ code: "read-only" }] })
+        expect(result.value.profiles[1]).toMatchObject({ writable: true, issues: [] })
         expect((await transport.writeProfile({
             kind: "ssh", id: "MY_SERVER", mode: "update", provider: "linux", revision: "synthetic-revision",
             confirmed: true, plaintextConsent: false, fields: { host: { op: "set", value: "synthetic-host" } },
-        })).ok).toBe(false)
-        expect(requests).toHaveLength(1)
+        })).ok).toBe(true)
+        expect(requests).toHaveLength(2)
+    })
+
+    test.each([
+        ["partial_write", "partial-write"], ["unknown_write", "unknown-write"], ["rolled_back", "rolled-back"],
+    ] as const)("surfaces %s without exposing error details", async (code, issue) => {
+        const data = structuredClone(listing)
+        Object.assign(data.data.providers[1], { readOnly: false })
+        Object.assign(data.data.profiles[1], { readOnly: false, revision: "revision" })
+        const transport = createSdkTransport({
+            serviceRequest: async (request: GuestRequest) => request.method === "GET"
+                ? { status: 200, body: JSON.stringify(data) }
+                : { status: 500, body: JSON.stringify({ error: { code, message: "private-canary" } }) },
+        }, null)
+        await transport.readProfiles()
+        const result = await transport.writeProfile({
+            kind: "ssh", id: "MY_SERVER", mode: "update", provider: "linux", revision: "revision",
+            plaintextConsent: false, fields: { host: { op: "set", value: "host" } },
+        })
+        expect(result).toEqual({ ok: false, issue: { code: issue } })
+        expect(JSON.stringify(result)).not.toContain("private-canary")
     })
 
     test("requires plaintext consent and maps create and revision-checked updates", async () => {

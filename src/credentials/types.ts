@@ -128,7 +128,7 @@ const CREDENTIAL_ERROR_MESSAGES: Readonly<Record<CredentialErrorCode, string>> =
     missing: "Credential profile is missing.",
     incomplete: "Credential profile is incomplete.",
     unavailable: "Credential provider is unavailable.",
-    unsupported: "Credential provider is unsupported on this platform; select a compatible credentials.provider in global autocode.jsonc.",
+    unsupported: "Credential provider is unsupported on this platform; select a compatible autocode.credentials.provider in global autocode.jsonc.",
 }
 
 export class CredentialError extends Error {

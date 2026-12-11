@@ -101,6 +101,20 @@ describe("config read", () => {
     expect(out.nodes[0].value).toBeNull();
   });
 
+  it("redacts credential branches before path resolution and sanitizes parser errors", async () => {
+    const canary = "config-read-secret-canary";
+    const file = await tmpFile(dir, "private.json", JSON.stringify({
+      autocode: { credentials: { provider: "text", text: { db: { PROFILE: { password: canary } } } } },
+    }));
+    for (const key_path of [undefined, "autocode.credentials", "autocode.credentials.text.db.PROFILE"]) {
+      const out = await configReadFlow(createLocalConfigAdapter(), { file_path: file, key_path });
+      expect(out).not.toContain(canary);
+    }
+    await writeFile(file, `{"autocode":{"credentials":{"text":"${canary}"`);
+    const malformed = await configReadFlow(createLocalConfigAdapter(), { file_path: file });
+    expect(malformed).not.toContain(canary);
+  });
+
   it("renders object summary", async () => {
     const file = await tmpFile(dir, "data.json", DATA);
     const res = await configReadFlow(createLocalConfigAdapter(), { file_path: file, key_path: "obj" });
@@ -216,6 +230,17 @@ describe("autocode_config_read tool (glob + file_paths output)", () => {
     const out = await execute({ file_path_glob: "data.json", key_path: "server" });
     expect(out.file_paths["data.json"].key_paths.host).toBe("h");
     expect(out.file_paths["data.json"].key_paths.port).toBe("80");
+  });
+
+  it("redacts credential branches from root and targeted reads", async () => {
+    const canary = "glob-config-secret-canary";
+    await tmpFile(toolDir, "autocode.jsonc", JSON.stringify({
+      autocode: { credentials: { provider: "text", text: { db: { PROFILE: { password: canary } } } } },
+    }));
+    for (const key_path of [undefined, "autocode.credentials", "autocode.credentials.text.db.PROFILE"]) {
+      const out = await execute({ file_path_glob: "autocode.jsonc", key_path });
+      expect(JSON.stringify(out)).not.toContain(canary);
+    }
   });
 
   it("value_regex filters leaves", async () => {

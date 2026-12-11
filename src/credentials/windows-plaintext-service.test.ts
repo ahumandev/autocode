@@ -9,10 +9,12 @@ const PLAINTEXT_PATH = fileURLToPath(new URL("./plaintext.ts", import.meta.url))
 const CONFIG_PATH = fileURLToPath(new URL("../config.ts", import.meta.url))
 const HANDLERS_PATH = fileURLToPath(new URL("../autochamber/service/handlers.ts", import.meta.url))
 
-test("default Windows plaintext service uses pinned synthetic snapshots and guarded writes", async (): Promise<void> => {
+test("Windows text service writes guarded global config and reads legacy profiles", async (): Promise<void> => {
     const source = `
         import { expect, mock } from "bun:test"
         import { createHash } from "node:crypto"
+        const path = await import("node:path")
+        mock.module("node:path", () => ({ ...path, ...path.win32, win32: path.win32, posix: path.posix, default: path.win32 }))
         const childProcess = await import("node:child_process")
         mock.module("node:child_process", () => ({
             ...childProcess, spawn() { throw new Error("Native process forbidden") },
@@ -25,20 +27,22 @@ test("default Windows plaintext service uses pinned synthetic snapshots and guar
             },
         }))
         Object.defineProperty(process, "platform", { value: "win32" })
+        process.env.OPENCODE_CONFIG_DIR = "C:\\\\Synthetic"
         const { WindowsCredentialProcessError } = await import(${JSON.stringify(PROCESS_PATH)})
         const sid = "S-1-5-21-123"
         const luid = "0000000000000001"
-        const path = "C:\\\\Synthetic\\\\credentials\\\\profiles.json"
+        const configPath = "C:\\\\Synthetic\\\\autocode.jsonc"
+        const legacyPath = "C:\\\\Synthetic\\\\credentials\\\\profiles.json"
         let identitySid = sid
         let identityLuid = luid
         let helperSid = sid
         let helperLuid = luid
-        let raw
+        let configRaw = Buffer.from('{\\n // private fixture comment\\n "autocode": { "credentials": { "provider": "text" } }\\n}\\n')
+        let legacyRaw
         let mode = "ok"
         const calls = []
-        const native = new Map()
         const hash = bytes => createHash("sha256").update(bytes).digest("hex").toUpperCase()
-        const currentStamp = () => raw === undefined ? "missing" : hash(raw)
+        const currentStamp = () => configRaw === undefined ? "missing" : hash(configRaw)
         mock.module(${JSON.stringify(PROCESS_PATH)}, () => ({
             WindowsCredentialProcessError,
             async runWindowsCredentialOperation(request, options = {}) {
@@ -47,37 +51,27 @@ test("default Windows plaintext service uses pinned synthetic snapshots and guar
                     return { version: 1, status: "ok", profileSid: identitySid, authenticationId: identityLuid }
                 if (options.expectedSid !== helperSid || request.authenticationId !== helperLuid)
                     throw new WindowsCredentialProcessError("denied")
-                if (request.operation === "profile-enumerate") {
-                    const prefix = "AutoCode/v1/" + request.kind + "/"
-                    return { version: 1, status: "ok", ids: [...native.keys()].filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length)) }
-                }
-                if (request.operation === "profile-read") {
-                    const value = native.get(request.target)
-                    return value === undefined ? { version: 1, status: "missing", nativeCode: 1168 }
-                        : { version: 1, status: "ok", payload: value, stamp: hash(Buffer.from(value)) }
+                if (request.operation === "profile-config-read") {
+                    expect(request.path).toBe(configPath)
+                    if (mode === "config-denied") throw new WindowsCredentialProcessError("denied")
+                    if (configRaw === undefined) return { version: 1, status: "missing", nativeCode: 2 }
+                    return { version: 1, status: "ok", payload: configRaw.toString("base64"),
+                        stamp: mode === "bad-config-stamp" ? "A".repeat(64) : hash(configRaw) }
                 }
                 if (request.operation === "profile-file-read") {
-                    expect(request.path).toBe(path)
-                    if (mode === "read-error") throw new WindowsCredentialProcessError("denied")
-                    if (raw === undefined) return { version: 1, status: "missing", nativeCode: 2 }
-                    return { version: 1, status: "ok", payload: raw.toString("base64"),
-                        stamp: mode === "bad-stamp" ? "A".repeat(64) : hash(raw) }
+                    expect(request.path).toBe(legacyPath)
+                    if (mode === "legacy-denied") throw new WindowsCredentialProcessError("denied")
+                    if (legacyRaw === undefined) return { version: 1, status: "missing", nativeCode: 2 }
+                    return { version: 1, status: "ok", payload: legacyRaw.toString("base64"),
+                        stamp: mode === "bad-legacy-stamp" ? "A".repeat(64) : hash(legacyRaw) }
                 }
-                if (request.operation === "profile-file-write") {
-                    expect(request.path).toBe(path)
-                    if (mode === "locked") throw new WindowsCredentialProcessError("locked")
-                    if (mode === "pin-drift-write") {
-                        helperLuid = "0000000000000002"
-                        throw new WindowsCredentialProcessError("denied")
+                if (request.operation === "profile-config-write") {
+                    expect(request.path).toBe(configPath)
+                    if (mode === "config-write-drift") {
+                        configRaw = Buffer.from(configRaw.toString("utf8") + "\\n// concurrent change\\n")
                     }
-                    if (mode === "timeout") {
-                        const error = new WindowsCredentialProcessError("failed")
-                        Object.defineProperty(error, "outcomeUnknown", { value: true })
-                        throw error
-                    }
-                    if (mode === "drift") raw = Buffer.from(JSON.stringify({ version: 1, profiles: { rest: { OTHER: { authorization: "synthetic-other" } } } }))
                     if (request.expectedStamp !== currentStamp()) throw new WindowsCredentialProcessError("denied")
-                    raw = Buffer.from(request.payload, "base64")
+                    configRaw = Buffer.from(request.payload, "base64")
                     return { version: 1, status: "ok" }
                 }
                 throw new Error("Unexpected helper operation")
@@ -85,68 +79,80 @@ test("default Windows plaintext service uses pinned synthetic snapshots and guar
         }))
         const plaintext = await import(${JSON.stringify(PLAINTEXT_PATH)})
         mock.module(${JSON.stringify(PLAINTEXT_PATH)}, () => ({
-            ...plaintext, async resolvePlaintextCredentialStorePath() { return path },
+            ...plaintext, async resolvePlaintextCredentialStorePath() { return legacyPath },
         }))
         const { createAutoChamberServiceHandlers } = await import(${JSON.stringify(HANDLERS_PATH)})
         const handlers = createAutoChamberServiceHandlers({ projects: [] })
-        const writes = () => calls.filter(item => item.request.operation === "profile-file-write")
-        const reads = () => calls.filter(item => item.request.operation === "profile-file-read")
+        const writes = () => calls.filter(item => item.request.operation === "profile-config-write")
         const input = { kind: "rest", id: "api", provider: "text",
-            fields: { authorization: "synthetic-secret" }, confirmPlaintext: true }
+            fields: { authorization: "synthetic-secret-canary" }, confirmPlaintext: true }
         const listing = await handlers.listProfiles()
         expect(listing.data.providers.find(item => item.provider === "text"))
             .toMatchObject({ unavailable: false, readOnly: false })
         expect((await handlers.createProfile({ ...input, confirmPlaintext: false })).body.error.code)
             .toBe("plaintext_confirmation_required")
-        expect(writes()).toHaveLength(0)
+        const originalStamp = currentStamp()
         const created = await handlers.createProfile(input)
         expect(created.ok).toBe(true)
         expect(writes()).toHaveLength(1)
-        expect(writes()[0]).toMatchObject({ request: { operation: "profile-file-write", expectedStamp: "missing",
+        expect(writes()[0]).toMatchObject({ request: { operation: "profile-config-write", expectedStamp: originalStamp,
             authenticationId: luid }, options: { expectedSid: sid } })
-        expect(JSON.parse(raw.toString("utf8")).profiles.rest.API.authorization).toBe("synthetic-secret")
-        expect(JSON.stringify(created)).not.toContain("synthetic-secret")
-        expect(JSON.stringify(created)).not.toContain(hash(raw))
+        expect(configRaw.toString("utf8")).toContain("synthetic-secret-canary")
+        expect(configRaw.toString("utf8")).toContain("// private fixture comment")
+        expect(JSON.stringify(created)).not.toContain("synthetic-secret-canary")
+        expect(JSON.stringify(created)).not.toContain(currentStamp())
         expect((await handlers.createProfile(input)).body.error.code).toBe("duplicate_profile")
-        raw = Buffer.from(" \\n" + raw.toString("utf8"))
-        const firstHash = hash(raw)
         const update = { kind: "rest", id: "api", provider: "text", revision: created.data.revision,
-            confirmPlaintext: true, fields: { authorization: { op: "set", value: "synthetic-rotated" } } }
-        expect((await handlers.patchProfile({ ...update, confirmPlaintext: false })).body.error.code).toBe("plaintext_confirmation_required")
-        const updated = await handlers.patchProfile(update)
-        expect(updated.ok).toBe(true)
-        expect(writes().at(-1).request.expectedStamp).toBe(firstHash)
+            confirmPlaintext: true, fields: { authorization: { op: "set", value: "synthetic-rotated-canary" } } }
+        configRaw = Buffer.from(configRaw.toString("utf8") + "\\n// external change\\n")
         expect((await handlers.patchProfile(update)).body.error.code).toBe("stale_revision")
-        expect(JSON.stringify(await handlers.listProfiles())).not.toContain("synthetic-rotated")
-        expect(JSON.stringify(await handlers.listProfiles())).not.toContain(hash(raw))
-        policy = "text"
-        expect((await handlers.listProfiles()).data.providers.find(item => item.provider === "text"))
-            .toMatchObject({ unavailable: false, readOnly: false })
-        expect((await handlers.createProfile({ ...input, id: "policy_plain" })).ok).toBe(true)
-        policy = "auto"
-        native.set("AutoCode/v1/rest/COLLISION", JSON.stringify({ version: 1, kind: "rest", fields: { authorization: "synthetic-native" } }))
-        expect((await handlers.createProfile({ ...input, id: "collision" })).body.error.code).toBe("provider_unavailable")
-        policy = "windows"
-        expect((await handlers.createProfile({ ...input, id: "policy" })).body.error.code).toBe("provider_not_allowed")
-        policy = "text"
+        const refreshed = await handlers.listProfiles()
+        const current = refreshed.data.profiles.find(item => item.id === "API")
+        expect(JSON.stringify(refreshed)).not.toContain("synthetic-secret-canary")
+        expect(JSON.stringify(refreshed)).not.toContain(currentStamp())
+        const updated = await handlers.patchProfile({ ...update, revision: current.revision })
+        expect(updated.ok).toBe(true)
+        expect((await handlers.patchProfile({ ...update, revision: current.revision })).body.error.code).toBe("stale_revision")
+        expect(JSON.stringify(updated)).not.toContain("synthetic-rotated-canary")
+        legacyRaw = Buffer.from(JSON.stringify({ version: 1, profiles: { rest: { LEGACY: { authorization: "legacy-canary" } } } }))
+        const withLegacy = await handlers.listProfiles()
+        const legacy = withLegacy.data.profiles.find(item => item.id === "LEGACY")
+        expect(legacy).toMatchObject({ provider: "text", readOnly: true, configured: { authorization: true } })
+        expect(legacy.revision).toBeUndefined()
+        expect(JSON.stringify(withLegacy)).not.toContain("legacy-canary")
+        expect((await handlers.createProfile({ ...input, id: "legacy" })).body.error.code).toBe("duplicate_profile")
+        const legacyDocument = JSON.parse(legacyRaw.toString("utf8"))
+        legacyDocument.profiles.rest.API = { authorization: "shadow-canary" }
+        legacyRaw = Buffer.from(JSON.stringify(legacyDocument))
+        const shadowed = await handlers.listProfiles()
+        expect(shadowed.data.profiles.find(item => item.id === "API").readOnly).toBe(true)
+        expect((await handlers.deleteProfile({
+            kind: "rest", id: "api", provider: "text", revision: updated.data.revision, confirm: true,
+        })).body.error.code).toBe("profile_shadowed")
+        delete legacyDocument.profiles.rest.API
+        legacyRaw = Buffer.from(JSON.stringify(legacyDocument))
+        const removed = await handlers.deleteProfile({
+            kind: "rest", id: "api", provider: "text", revision: updated.data.revision, confirm: true,
+        })
+        expect(removed.ok).toBe(true)
+        expect(configRaw.toString("utf8")).not.toContain("synthetic-rotated-canary")
+        expect(JSON.parse(legacyRaw.toString("utf8")).profiles.rest.LEGACY.authorization).toBe("legacy-canary")
         const beforeFailures = writes().length
-        const stableRaw = raw
-        raw = Buffer.from('{"version":1,"profiles":{},"profiles":{}}')
-        expect((await handlers.createProfile({ ...input, id: "malformed" })).body.error.code).toBe("provider_unavailable")
-        raw = stableRaw
-        for (const failure of ["read-error", "bad-stamp"]) {
+        for (const failure of ["config-denied", "bad-config-stamp", "legacy-denied", "bad-legacy-stamp"]) {
             mode = failure
-            expect((await handlers.listProfiles()).data.providers.find(item => item.provider === "text"))
+            const result = await handlers.listProfiles()
+            expect(result.data.providers.find(item => item.provider === "text"))
                 .toMatchObject({ unavailable: true, readOnly: true })
             expect((await handlers.createProfile({ ...input, id: "blocked" })).body.error.code).toBe("provider_unavailable")
         }
         mode = "ok"
+        const stableLegacy = legacyRaw
+        legacyRaw = Buffer.from('{"version":1,"profiles":{},"profiles":{}}')
+        expect((await handlers.createProfile({ ...input, id: "malformed" })).body.error.code).toBe("provider_unavailable")
+        legacyRaw = stableLegacy
         helperLuid = "0000000000000002"
         expect((await handlers.createProfile({ ...input, id: "blocked" })).body.error.code).toBe("provider_unavailable")
         helperLuid = luid
-        helperSid = "S-1-5-21-456"
-        expect((await handlers.createProfile({ ...input, id: "blocked" })).body.error.code).toBe("provider_unavailable")
-        helperSid = sid
         identityLuid = "0000000000000002"
         expect((await handlers.createProfile({ ...input, id: "blocked" })).body.error.code).toBe("provider_unavailable")
         identityLuid = luid
@@ -154,26 +160,13 @@ test("default Windows plaintext service uses pinned synthetic snapshots and guar
         expect((await handlers.createProfile({ ...input, id: "blocked" })).body.error.code).toBe("provider_unavailable")
         identitySid = sid
         expect(writes()).toHaveLength(beforeFailures)
-        mode = "pin-drift-write"
-        const beforePinDrift = writes().length
-        expect((await handlers.createProfile({ ...input, id: "pin_drift" })).body.error.code).toBe("write_failed")
-        expect(writes()).toHaveLength(beforePinDrift + 1)
-        helperLuid = luid
-        mode = "locked"
-        expect((await handlers.createProfile({ ...input, id: "locked" })).body.error.code).toBe("write_failed")
-        mode = "timeout"
-        const beforeTimeout = writes().length
-        expect((await handlers.createProfile({ ...input, id: "timeout" })).body.error.code).toBe("write_failed")
-        expect(writes()).toHaveLength(beforeTimeout + 1)
-        expect(calls.at(-1).request.operation).toBe("profile-file-write")
-        mode = "drift"
-        const beforeDrift = writes().length
-        expect((await handlers.createProfile({ ...input, id: "drift" })).body.error.code).toBe("write_failed")
-        expect(writes()).toHaveLength(beforeDrift + 1)
-        expect(JSON.parse(raw.toString("utf8")).profiles.rest.DRIFT).toBeUndefined()
-        expect(reads().every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
-        expect(writes().every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
-        expect(calls.some(item => ["file-write", "file-read", "write"].includes(item.request.operation))).toBe(false)
+        mode = "config-write-drift"
+        expect((await handlers.createProfile({ ...input, id: "drift" })).body.error.code).toBe("partial_write")
+        mode = "ok"
+        expect(configRaw.toString("utf8")).not.toContain("synthetic-secret-canary")
+        const guarded = calls.filter(item => ["profile-config-read", "profile-config-write", "profile-file-read"].includes(item.request.operation))
+        expect(guarded.every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
+        expect(calls.some(item => ["file-write", "file-read", "profile-file-write", "write"].includes(item.request.operation))).toBe(false)
     `
     const directory = await mkdtemp(join(tmpdir(), "autocode-plaintext-mock-"))
     try {

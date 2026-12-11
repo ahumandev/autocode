@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs"
+import * as fs from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { enumerateAutocodeConfigCandidates, loadAutocodeConfig, loadAutocodeConfigDetails } from "../config"
 import type { PermissionRule } from "../utils/permissions"
-import { readSettings, settingsRevision, settingsScopeId, updateSettings, type SettingsPatch } from "./settings"
+import { readSettings, settingsRevision, settingsScopeId, updateSettings, type SettingsFileSystem, type SettingsPatch } from "./settings"
 
 describe("shared config loader filesystem integration", () => {
     let root: string
@@ -97,9 +98,9 @@ describe("shared config loader filesystem integration", () => {
         ])
         expect(result.candidates).toEqual(candidates.map((candidate) => ({ ...candidate, state: "missing" })))
         expect(result.failure).toBeUndefined()
-        expect(result.config?.skills).toEqual({ freeze: false })
+        expect(result.config).not.toHaveProperty("skills")
         expect(result.config?.memory.directory).toBe(".opencode/autocode/memory")
-        expect(result.config?.credentials).toEqual({ provider: "auto" })
+        expect(result.config?.credentials).toEqual({ provider: "text" })
         expect(result.config?.tiers).toEqual({})
         expect(result.trace).toEqual([])
     })
@@ -235,16 +236,13 @@ describe("shared config loader filesystem integration", () => {
         expect(snapshot(root)).toEqual(before)
     })
 
-    test.serial("reports default skill seeding without changing an existing global document", async () => {
+    test.serial("preserves an existing global document without seeding skills", async () => {
         const globalAuto = join(global, "autocode.jsonc")
         const raw = '{ "autocode": { "sandbox": { "sync_method": "copy" } } }\n'
         write(globalAuto, raw)
         const result = await details()
-        expect(result.config?.skills).toEqual({ freeze: false })
-        expect(result.trace).toContainEqual({
-            target: ["skills", "freeze"], action: "set",
-            cause: { file: globalAuto, path: ["autocode", "skills"] },
-        })
+        expect(result.config).not.toHaveProperty("skills")
+        expect(result.config).toEqual(await ordinary())
         expect(readFileSync(globalAuto, "utf8")).toBe(raw)
     })
 
@@ -305,6 +303,93 @@ describe("shared config loader filesystem integration", () => {
                 overridden: [{ file: globalAuto, path: ["permissions", 0], scopeId: settingsScopeId(globalAuto) }],
             },
         ])
+    })
+
+    test.serial("edits secure global settings without exposing or changing credential profiles", async () => {
+        if (process.platform === "win32") return
+        const file = join(global, "autocode.jsonc")
+        const secret = "settings-profile-canary"
+        const raw = `{
+  // global comment
+  "autocode": {
+    "memory": { "directory": "before" },
+    "credentials": {
+      "provider": "text",
+      // profile comment
+      "text": { "rest": { "API": { "authorization": "${secret}" } } }
+    }
+  }
+}\n`
+        write(file, raw)
+        chmodSync(global, 0o700)
+        chmodSync(file, 0o600)
+        const context = { worktree, directory: active }
+        const first = await readSettings(context)
+        const selected = first.scopes.find((scope): boolean => scope.file === file)
+        expect(selected?.state).toBe("valid")
+        if (!selected?.revision) throw new Error("Missing secure revision")
+        expect(JSON.stringify(first)).not.toContain(secret)
+        const result = await updateSettings(context, {
+            scopeId: selected.id, revision: selected.revision,
+            patches: [
+                { op: "set", path: ["autocode", "memory", "directory"], value: "after" },
+                { op: "set", path: ["autocode", "credentials", "provider"], value: "windows" },
+            ],
+        })
+        const saved = readFileSync(file, "utf8")
+        expect(saved).toContain("// global comment")
+        expect(saved).toContain(`// profile comment\n      "text": { "rest": { "API": { "authorization": "${secret}" } } }`)
+        expect(saved).toContain('"directory": "after"')
+        expect(saved).toContain('"provider": "windows"')
+        expect(statSync(file).mode & 0o777).toBe(0o600)
+        expect(JSON.stringify(result)).not.toContain(secret)
+        expect(result.scopes.find((scope): boolean => scope.file === file)?.revision).not.toBe(selected?.revision)
+    })
+
+    test.serial("rejects stale revisions and unsafe permissions for secret-bearing settings", async () => {
+        if (process.platform === "win32") return
+        const file = join(global, "autocode.jsonc")
+        const raw = '{ "autocode": { "credentials": { "provider": "text", "text": { "rest": { "API": { "authorization": "first-canary" } } } } } }\n'
+        write(file, raw)
+        chmodSync(global, 0o700)
+        chmodSync(file, 0o600)
+        const context = { worktree, directory: active }
+        const selected = (await readSettings(context)).scopes.find((scope): boolean => scope.file === file)
+        if (!selected?.revision) throw new Error("Missing secure revision")
+        writeFileSync(file, raw.replace("first-canary", "second-canary"))
+        const input = { scopeId: selected.id, revision: selected.revision,
+            patches: [{ op: "set", path: ["autocode", "memory", "directory"], value: "after" }] }
+        await expect(updateSettings(context, input)).rejects.toMatchObject({ code: "conflict" })
+        const current = (await readSettings(context)).scopes.find((scope): boolean => scope.file === file)
+        if (!current?.revision) throw new Error("Missing refreshed revision")
+        chmodSync(file, 0o644)
+        await expect(updateSettings(context, { ...input, revision: current.revision })).rejects.toMatchObject({ code: "io_error" })
+        const denied = await readSettings(context)
+        expect(denied.scopes.find((scope): boolean => scope.file === file)?.revision).toBeNull()
+        expect(JSON.stringify(denied)).not.toContain("second-canary")
+        expect(readFileSync(file, "utf8")).toContain("second-canary")
+    })
+
+    test.serial("rejects credential drift during a secure settings commit", async () => {
+        if (process.platform === "win32") return
+        const file = join(global, "autocode.jsonc")
+        const raw = '{ "autocode": { "credentials": { "text": { "rest": { "API": { "authorization": "before-canary" } } } } } }\n'
+        write(file, raw)
+        chmodSync(global, 0o700)
+        chmodSync(file, 0o600)
+        const context = { worktree, directory: active }
+        const selected = (await readSettings(context)).scopes.find((scope): boolean => scope.file === file)
+        if (!selected?.revision) throw new Error("Missing secure revision")
+        const racingFs = { ...fs, writeFileSync: (descriptor: number, contents: string): void => {
+            writeFileSync(descriptor, contents, "utf8")
+            writeFileSync(file, raw.replace("before-canary", "after-canary"))
+        } } as SettingsFileSystem
+        await expect(updateSettings(context, { scopeId: selected.id, revision: selected.revision,
+            patches: [{ op: "set", path: ["autocode", "memory", "directory"], value: "updated" }] }, racingFs))
+            .rejects.toMatchObject({ code: "conflict" })
+        expect(readFileSync(file, "utf8")).toContain("after-canary")
+        expect(readFileSync(file, "utf8")).not.toContain("updated")
+        expect(readdirSync(global).filter((name): boolean => name.includes(".tmp"))).toEqual([])
     })
 
     test.serial("tracks byte-level revision drift and reports invalid settings", async () => {
@@ -466,7 +551,7 @@ describe("shared config loader filesystem integration", () => {
         await expect(updateSettings({ worktree, directory: active }, {
             scopeId: settingsScopeId(file),
             revision: settingsRevision(file, readFileSync(file)),
-            patches: [{ op: "set", path: ["autocode", "skills", "freeze"], value: true }],
+            patches: [{ op: "set", path: ["autocode", "memory", "directory"], value: "memory" }],
         })).rejects.toMatchObject({ code: "invalid_config" })
         expect(snapshot(root)).toEqual(before)
     })

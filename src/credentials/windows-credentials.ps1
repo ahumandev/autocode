@@ -61,6 +61,8 @@ public static class AutoCodeWindowsCredentials
     private const int ErrorNoToken = 1008;
     private const int ErrorNotFound = 1168;
     private static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
+    private static readonly UnicodeEncoding Utf16 = new UnicodeEncoding(false, false, true);
+    private const string PairComment = "AutoCode credential pair v2";
     private static bool traceEnabled;
     private static long traceStartTicks;
     private static int traceInputBytes;
@@ -333,8 +335,8 @@ public static class AutoCodeWindowsCredentials
             Dictionary<string, object> request = new RequestParser(input).Parse();
             string operation = ValidateRequest(request);
             Trace("parse-after");
-            fileOperation = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
-            profileOperation = operation == "profile-identity" || operation == "profile-enumerate" || operation == "profile-read" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-file-write";
+            fileOperation = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-config-read" || operation == "profile-file-write" || operation == "profile-config-write";
+            profileOperation = operation == "profile-identity" || operation == "profile-enumerate" || operation == "profile-pair-enumerate" || operation == "profile-read" || operation == "profile-raw-read" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-config-read" || operation == "profile-file-write" || operation == "profile-config-write" || operation == "profile-pair-read" || operation == "profile-pair-write" || operation == "profile-pair-delete";
             // GetCurrent uses the effective thread/process token, never the interactive desktop account.
             Trace("tokenSID-before");
             using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
@@ -471,10 +473,11 @@ public static class AutoCodeWindowsCredentials
         if (!request.TryGetValue("version", out version) || !(version is int) || (int)version != 1)
             throw new Failure("invalid");
         string operation = RequiredString(request, "operation");
-        bool native = operation == "read" || operation == "write" || operation == "delete" || operation == "profile-read" || operation == "profile-write" || operation == "profile-delete";
-        bool enumerate = operation == "enumerate" || operation == "enumerate-strict" || operation == "profile-enumerate";
-        bool profile = operation == "profile-read" || operation == "profile-enumerate" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-file-write";
-        bool file = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-file-write";
+        bool pair = operation == "profile-pair-read" || operation == "profile-pair-write" || operation == "profile-pair-delete";
+        bool native = operation == "read" || operation == "write" || operation == "delete" || operation == "profile-read" || operation == "profile-raw-read" || operation == "profile-write" || operation == "profile-delete" || pair;
+        bool enumerate = operation == "enumerate" || operation == "enumerate-strict" || operation == "profile-enumerate" || operation == "profile-pair-enumerate";
+        bool profile = operation == "profile-read" || operation == "profile-raw-read" || operation == "profile-enumerate" || operation == "profile-pair-enumerate" || operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-read" || operation == "profile-config-read" || operation == "profile-file-write" || operation == "profile-config-write" || pair;
+        bool file = operation == "file-read" || operation == "file-write" || operation == "profile-file-read" || operation == "profile-config-read" || operation == "profile-file-write" || operation == "profile-config-write";
         if (!native && !enumerate && !file && operation != "identity" && operation != "profile-identity")
             throw new Failure("invalid");
         foreach (KeyValuePair<string, object> field in request)
@@ -483,10 +486,11 @@ public static class AutoCodeWindowsCredentials
                 (native && field.Key == "target") ||
                 (enumerate && field.Key == "kind") ||
                 (profile && field.Key == "authenticationId") ||
-                ((operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write") && field.Key == "expectedStamp") ||
+                ((operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write" || operation == "profile-config-write" || operation == "profile-pair-write" || operation == "profile-pair-delete") && field.Key == "expectedStamp") ||
+                (operation == "profile-pair-write" && (field.Key == "username" || field.Key == "password")) ||
                 (file && field.Key == "path") ||
                 ((operation == "file-read" || operation == "file-write") && field.Key == "maxBytes") ||
-                ((operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write") && field.Key == "payload");
+                ((operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write" || operation == "profile-config-write") && field.Key == "payload");
             if (!allowed)
                 throw new Failure("invalid");
             if (field.Key == "maxBytes")
@@ -502,7 +506,9 @@ public static class AutoCodeWindowsCredentials
         if (native)
         {
             string target = RequiredString(request, "target");
-            if (target.Length > TargetLimit || !TargetPattern.IsMatch(target))
+            if (target.Length > TargetLimit || (pair
+                ? !Regex.IsMatch(target, @"\AAutoCode/v2/(ssh|db|rest)/[A-Z0-9_]+\z", RegexOptions.CultureInvariant)
+                : !TargetPattern.IsMatch(target)))
                 throw new Failure("invalid");
         }
         if (enumerate)
@@ -513,17 +519,29 @@ public static class AutoCodeWindowsCredentials
         }
         if (file)
             RequiredString(request, "path");
-        if (operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write")
+        if (operation == "write" || operation == "file-write" || operation == "profile-write" || operation == "profile-file-write" || operation == "profile-config-write")
             RequiredString(request, "payload");
         if (profile && (!request.ContainsKey("expectedSid") ||
             !Regex.IsMatch(RequiredString(request, "authenticationId"), @"\A[0-9A-F]{16}\z", RegexOptions.CultureInvariant)))
             throw new Failure("invalid");
-        if (operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write")
+        if (operation == "profile-pair-write")
+        {
+            if (!request.ContainsKey("username") && !request.ContainsKey("password")) throw new Failure("invalid");
+            if (request.ContainsKey("username"))
+            {
+                string username = RequiredString(request, "username");
+                if (username.Length > 513 || username.IndexOf('\0') >= 0) throw new Failure("invalid");
+                Utf16.GetByteCount(username);
+            }
+            if (request.ContainsKey("password") && Utf16.GetByteCount(RequiredString(request, "password")) > CredentialLimit)
+                throw new Failure("too_large");
+        }
+        if (operation == "profile-write" || operation == "profile-delete" || operation == "profile-file-write" || operation == "profile-config-write" || operation == "profile-pair-write" || operation == "profile-pair-delete")
         {
             string stamp = RequiredString(request, "expectedStamp");
             if (stamp != "missing" && !Regex.IsMatch(stamp, @"\A[0-9A-F]{64}\z", RegexOptions.CultureInvariant))
                 throw new Failure("invalid");
-            if (operation == "profile-delete" && stamp == "missing")
+            if ((operation == "profile-delete" || operation == "profile-pair-delete") && stamp == "missing")
                 throw new Failure("invalid");
         }
         return operation;
@@ -558,6 +576,42 @@ public static class AutoCodeWindowsCredentials
     private static Dictionary<string, object> Dispatch(Dictionary<string, object> request, string operation,
         WindowsIdentity identity, SecurityIdentifier sid)
     {
+        if (operation == "profile-pair-read")
+        {
+            AssertProfilePin(request);
+            string username;
+            string password;
+            byte[] hash = null;
+            try
+            {
+                hash = ReadPair((string)request["target"], out username, out password);
+                AssertProfilePin(request);
+                Dictionary<string, object> result = Ok();
+                if (username != null) result.Add("username", username);
+                if (password != null) result.Add("password", password);
+                result.Add("stamp", BitConverter.ToString(hash).Replace("-", ""));
+                return result;
+            }
+            catch
+            {
+                AssertProfilePin(request);
+                throw;
+            }
+            finally
+            {
+                if (hash != null) Array.Clear(hash, 0, hash.Length);
+            }
+        }
+        if (operation == "profile-pair-write")
+        {
+            WriteGuardedPair(request);
+            return Ok();
+        }
+        if (operation == "profile-pair-delete")
+        {
+            DeleteGuardedPair(request);
+            return Ok();
+        }
         if (operation == "profile-identity")
         {
             ProfilePin pin = CurrentProfilePin();
@@ -568,13 +622,15 @@ public static class AutoCodeWindowsCredentials
             result.Add("authenticationId", pin.AuthenticationId);
             return result;
         }
-        if (operation == "profile-enumerate")
+        if (operation == "profile-enumerate" || operation == "profile-pair-enumerate")
         {
             AssertProfilePin(request);
             string[] ids;
             try
             {
-                ids = EnumerateCredentialIds((string)request["kind"], true);
+                ids = operation == "profile-pair-enumerate"
+                    ? EnumeratePairCredentialIds((string)request["kind"])
+                    : EnumerateCredentialIds((string)request["kind"], true);
             }
             catch
             {
@@ -615,6 +671,27 @@ public static class AutoCodeWindowsCredentials
                 Array.Clear(hash, 0, hash.Length);
             }
         }
+        if (operation == "profile-raw-read")
+        {
+            AssertProfilePin(request);
+            byte[] bytes = null;
+            try
+            {
+                bytes = ReadProfileBlob((string)request["target"]);
+                string payload = Utf8.GetString(bytes);
+                AssertProfilePin(request);
+                return WithPayload(payload);
+            }
+            catch
+            {
+                AssertProfilePin(request);
+                throw;
+            }
+            finally
+            {
+                if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
+            }
+        }
         if (operation == "profile-write")
         {
             WriteGuardedCredential(request);
@@ -627,11 +704,23 @@ public static class AutoCodeWindowsCredentials
         }
         if (operation == "profile-file-write")
         {
-            WriteGuardedProfileFile(request, sid);
+            WriteGuardedProfileFile(request, sid, false);
+            return Ok();
+        }
+        if (operation == "profile-config-write")
+        {
+            WriteGuardedProfileFile(request, sid, true);
             return Ok();
         }
         if (operation == "profile-file-read")
             return ReadStampedProfileFile(request, sid);
+        if (operation == "profile-config-read")
+        {
+            PathPlan configPath = ValidatePath(RequiredString(request, "path"));
+            if (!string.Equals(Path.GetFileName(configPath.FullPath), "autocode.jsonc", StringComparison.OrdinalIgnoreCase))
+                throw new Failure("invalid");
+            return ReadStampedFile(request, sid, configPath);
+        }
         if (operation == "identity")
         {
             Dictionary<string, object> result = Ok();
@@ -782,6 +871,191 @@ public static class AutoCodeWindowsCredentials
         {
             if (actualHash != null)
                 Array.Clear(actualHash, 0, actualHash.Length);
+        }
+    }
+
+    private static byte[] PairStamp(string username, byte[] password, bool hasUsername, bool hasPassword)
+    {
+        byte[] name = Utf16.GetBytes(username);
+        int prefix = hasUsername && hasPassword ? 0 : 5;
+        byte[] data = new byte[prefix + 4 + name.Length + password.Length];
+        try
+        {
+            // The legacy hash remains unchanged when both fields exist.
+            if (prefix != 0)
+            {
+                for (int i = 0; i < 4; i++) data[i] = 255;
+                data[4] = hasUsername ? (byte)1 : (byte)2;
+            }
+            int length = name.Length;
+            data[prefix] = (byte)length;
+            data[prefix + 1] = (byte)(length >> 8);
+            data[prefix + 2] = (byte)(length >> 16);
+            data[prefix + 3] = (byte)(length >> 24);
+            Buffer.BlockCopy(name, 0, data, prefix + 4, name.Length);
+            Buffer.BlockCopy(password, 0, data, prefix + 4 + name.Length, password.Length);
+            return CredentialStamp(data);
+        }
+        finally
+        {
+            Array.Clear(name, 0, name.Length);
+            Array.Clear(data, 0, data.Length);
+        }
+    }
+
+    private static byte[] ReadPair(string target, out string username, out string password)
+    {
+        IntPtr pointer = IntPtr.Zero;
+        byte[] bytes = null;
+        try
+        {
+            if (!CredRead(target, GenericCredential, 0, out pointer))
+                throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            if (pointer == IntPtr.Zero) throw new Failure("invalid");
+            NativeCredential credential = (NativeCredential)Marshal.PtrToStructure(pointer, typeof(NativeCredential));
+            if (credential.CredentialBlobSize > CredentialLimit) throw new Failure("too_large");
+            if (credential.Type != GenericCredential || credential.TargetName == IntPtr.Zero ||
+                !string.Equals(Marshal.PtrToStringUni(credential.TargetName), target, StringComparison.Ordinal) ||
+                credential.Comment == IntPtr.Zero ||
+                (credential.CredentialBlobSize % 2) != 0 ||
+                (credential.CredentialBlobSize != 0 && credential.CredentialBlob == IntPtr.Zero))
+                throw new Failure("invalid");
+            string comment = Marshal.PtrToStringUni(credential.Comment);
+            bool hasUsername = comment == PairComment || comment == PairComment + "/username";
+            bool hasPassword = comment == PairComment || comment == PairComment + "/password";
+            if (!hasUsername && !hasPassword) throw new Failure("invalid");
+            string nativeUsername = credential.UserName == IntPtr.Zero ? "" : Marshal.PtrToStringUni(credential.UserName);
+            if (nativeUsername == null || nativeUsername.Length > 513 || (!hasUsername && nativeUsername.Length != 0) ||
+                (!hasPassword && credential.CredentialBlobSize != 0)) throw new Failure("invalid");
+            Utf16.GetByteCount(nativeUsername);
+            bytes = new byte[(int)credential.CredentialBlobSize];
+            if (bytes.Length != 0) Marshal.Copy(credential.CredentialBlob, bytes, 0, bytes.Length);
+            username = hasUsername ? nativeUsername : null;
+            password = hasPassword ? Utf16.GetString(bytes) : null;
+            return PairStamp(nativeUsername, bytes, hasUsername, hasPassword);
+        }
+        finally
+        {
+            if (bytes != null) Array.Clear(bytes, 0, bytes.Length);
+            if (pointer != IntPtr.Zero) CredFree(pointer);
+        }
+    }
+
+    private static bool EqualPairStamp(byte[] actual, byte[] expected)
+    {
+        if (actual == null || expected == null || actual.Length != 32 || expected.Length != 32) return false;
+        int difference = 0;
+        for (int i = 0; i < 32; i++) difference |= actual[i] ^ expected[i];
+        return difference == 0;
+    }
+
+    private static void DeleteGuardedPair(Dictionary<string, object> request)
+    {
+        string target = RequiredString(request, "target");
+        string stamp = RequiredString(request, "expectedStamp");
+        byte[] expected = new byte[32];
+        byte[] observed = null;
+        try
+        {
+            for (int i = 0; i < expected.Length; i++)
+                expected[i] = byte.Parse(stamp.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            AssertProfilePin(request);
+            string username;
+            string password;
+            observed = ReadPair(target, out username, out password);
+            if (!EqualPairStamp(observed, expected)) throw new Failure("denied");
+            AssertProfilePin(request);
+            if (!CredDelete(target, GenericCredential, 0)) throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            AssertProfilePin(request);
+        }
+        finally
+        {
+            Array.Clear(expected, 0, expected.Length);
+            if (observed != null) Array.Clear(observed, 0, observed.Length);
+        }
+    }
+
+    private static void WriteGuardedPair(Dictionary<string, object> request)
+    {
+        string target = RequiredString(request, "target");
+        bool hasUsername = request.ContainsKey("username");
+        bool hasPassword = request.ContainsKey("password");
+        string username = hasUsername ? RequiredString(request, "username") : "";
+        string stamp = RequiredString(request, "expectedStamp");
+        byte[] bytes = Utf16.GetBytes(hasPassword ? RequiredString(request, "password") : "");
+        byte[] expected = null;
+        byte[] observed = null;
+        byte[] written = null;
+        IntPtr targetPointer = IntPtr.Zero;
+        IntPtr usernamePointer = IntPtr.Zero;
+        IntPtr commentPointer = IntPtr.Zero;
+        IntPtr blob = IntPtr.Zero;
+        try
+        {
+            if (stamp != "missing")
+            {
+                expected = new byte[32];
+                for (int i = 0; i < expected.Length; i++)
+                    expected[i] = byte.Parse(stamp.Substring(i * 2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+            }
+            written = PairStamp(username, bytes, hasUsername, hasPassword);
+            targetPointer = Marshal.StringToHGlobalUni(target);
+            if (hasUsername) usernamePointer = Marshal.StringToHGlobalUni(username);
+            commentPointer = Marshal.StringToHGlobalUni(hasUsername && hasPassword ? PairComment :
+                PairComment + (hasUsername ? "/username" : "/password"));
+            if (bytes.Length != 0)
+            {
+                blob = Marshal.AllocHGlobal(bytes.Length);
+                Marshal.Copy(bytes, 0, blob, bytes.Length);
+            }
+            NativeCredential credential = new NativeCredential();
+            credential.Type = GenericCredential;
+            credential.TargetName = targetPointer;
+            credential.UserName = usernamePointer;
+            credential.Comment = commentPointer;
+            credential.CredentialBlobSize = (uint)bytes.Length;
+            credential.CredentialBlob = blob;
+            credential.Persist = LocalMachinePersistence;
+            AssertProfilePin(request);
+            string currentUsername;
+            string currentPassword;
+            try
+            {
+                observed = ReadPair(target, out currentUsername, out currentPassword);
+            }
+            catch (Failure failure)
+            {
+                if (!IsAbsentCredentialRead(failure.Status, failure.NativeCode)) throw;
+            }
+            if (expected == null ? observed != null : !EqualPairStamp(observed, expected))
+                throw new Failure("denied");
+            AssertProfilePin(request);
+            // Credential Manager does not provide atomic compare-and-write.
+            if (!CredWrite(ref credential, 0)) throw NativeFailure(Marshal.GetLastWin32Error(), false);
+            AssertProfilePin(request);
+            if (observed != null) Array.Clear(observed, 0, observed.Length);
+            observed = ReadPair(target, out currentUsername, out currentPassword);
+            AssertProfilePin(request);
+            if (!EqualPairStamp(observed, written)) throw new Failure("denied");
+        }
+        finally
+        {
+            if (expected != null) Array.Clear(expected, 0, expected.Length);
+            if (observed != null) Array.Clear(observed, 0, observed.Length);
+            if (written != null) Array.Clear(written, 0, written.Length);
+            if (blob != IntPtr.Zero)
+            {
+                for (int i = 0; i < bytes.Length; i++) Marshal.WriteByte(blob, i, 0);
+                Marshal.FreeHGlobal(blob);
+            }
+            if (usernamePointer != IntPtr.Zero)
+            {
+                for (int i = 0; i < (username.Length + 1) * 2; i++) Marshal.WriteByte(usernamePointer, i, 0);
+                Marshal.FreeHGlobal(usernamePointer);
+            }
+            if (commentPointer != IntPtr.Zero) Marshal.FreeHGlobal(commentPointer);
+            if (targetPointer != IntPtr.Zero) Marshal.FreeHGlobal(targetPointer);
+            Array.Clear(bytes, 0, bytes.Length);
         }
     }
 
@@ -1007,8 +1281,29 @@ public static class AutoCodeWindowsCredentials
 
     private static string[] ClassifyCredentialIds(string kind, bool strict, bool success, int error, uint count, IntPtr credentials)
     {
+        return ClassifyCredentialIdsForVersion(kind, strict, success, error, count, credentials, "v1");
+    }
+
+    private static string[] EnumeratePairCredentialIds(string kind)
+    {
+        IntPtr credentials = IntPtr.Zero;
+        uint count = 0;
+        try
+        {
+            bool success = CredEnumerate(null, 0, out count, out credentials);
+            int error = success ? 0 : Marshal.GetLastWin32Error();
+            return ClassifyCredentialIdsForVersion(kind, true, success, error, count, credentials, "v2");
+        }
+        finally
+        {
+            if (credentials != IntPtr.Zero) CredFree(credentials);
+        }
+    }
+
+    private static string[] ClassifyCredentialIdsForVersion(string kind, bool strict, bool success, int error, uint count, IntPtr credentials, string version)
+    {
         const int MaximumCredentials = 4096;
-        string prefix = "AutoCode/v1/" + kind + "/";
+        string prefix = "AutoCode/" + version + "/" + kind + "/";
         if (!success)
         {
             if (error == 1168)
@@ -1459,9 +1754,9 @@ public static class AutoCodeWindowsCredentials
         return status == "missing" && nativeCode == ErrorFileNotFound;
     }
 
-    private static SafeFileHandle AcquireProfileFileLock(PathPlan path, SecurityIdentifier sid)
+    private static SafeFileHandle AcquireProfileFileLock(PathPlan path, SecurityIdentifier sid, string name)
     {
-        string lockPath = Path.Combine(path.Parent, ".profiles.lock");
+        string lockPath = Path.Combine(path.Parent, name);
         if (lockPath.Length > PathLimit)
             throw new Failure("invalid");
         byte[] descriptor = OwnerFileSecurity(sid).GetSecurityDescriptorBinaryForm();
@@ -1586,8 +1881,12 @@ public static class AutoCodeWindowsCredentials
 
     private static Dictionary<string, object> ReadStampedProfileFile(Dictionary<string, object> request, SecurityIdentifier sid)
     {
+        return ReadStampedFile(request, sid, ValidateProfileFilePath(request));
+    }
+
+    private static Dictionary<string, object> ReadStampedFile(Dictionary<string, object> request, SecurityIdentifier sid, PathPlan path)
+    {
         AssertProfilePin(request);
-        PathPlan path = ValidateProfileFilePath(request);
         byte[] bytes = null;
         byte[] hash = null;
         try
@@ -1619,10 +1918,12 @@ public static class AutoCodeWindowsCredentials
         }
     }
 
-    private static void WriteGuardedProfileFile(Dictionary<string, object> request, SecurityIdentifier sid)
+    private static void WriteGuardedProfileFile(Dictionary<string, object> request, SecurityIdentifier sid, bool config)
     {
         AssertProfilePin(request);
-        PathPlan path = ValidateProfileFilePath(request);
+        PathPlan path = config ? ValidatePath(RequiredString(request, "path")) : ValidateProfileFilePath(request);
+        if (config && !string.Equals(Path.GetFileName(path.FullPath), "autocode.jsonc", StringComparison.OrdinalIgnoreCase))
+            throw new Failure("invalid");
         string payload = RequiredString(request, "payload");
         byte[] bytes;
         try { bytes = Convert.FromBase64String(payload); }
@@ -1650,7 +1951,7 @@ public static class AutoCodeWindowsCredentials
                 HandleInformation written = new HandleInformation();
                 ExecuteProfileFileTransaction(
                     delegate { AssertProfilePin(request); },
-                    delegate { pinned.Verify(sid); return AcquireProfileFileLock(path, sid); },
+                    delegate { pinned.Verify(sid); return AcquireProfileFileLock(path, sid, config ? ".autocode-config-profiles.lock" : ".profiles.lock"); },
                     delegate { return ReadGuardedProfileFile(path, pinned, sid); },
                     delegate {
                         destination = OpenDestination(path, FileLimit, sid);
@@ -1674,6 +1975,20 @@ public static class AutoCodeWindowsCredentials
                         }
                     },
                     delegate {
+                        if (config)
+                        {
+                            byte[] latest = ReadGuardedProfileFile(path, pinned, sid);
+                            try
+                            {
+                                CredentialObservation observed = latest == null ? CredentialObservation.NotFound : CredentialObservation.Found;
+                                if (!CanWriteCredential(expected, expectedHash, observed, latest, true))
+                                    throw new Failure("denied");
+                            }
+                            finally
+                            {
+                                if (latest != null) Array.Clear(latest, 0, latest.Length);
+                            }
+                        }
                         // Standalone writers do not honor this lock and can race this replacement.
                         if (!MoveFileEx(temp, path.FullPath, ReplaceExisting | WriteThrough))
                             throw NativeFailure(Marshal.GetLastWin32Error(), true);
@@ -1685,6 +2000,24 @@ public static class AutoCodeWindowsCredentials
                                 current.FileIndexHigh != written.FileIndexHigh || current.FileIndexLow != written.FileIndexLow ||
                                 current.Size != written.Size) throw new Failure("denied");
                             pinned.Verify(sid);
+                        }
+                        if (config)
+                        {
+                            byte[] actual = ReadGuardedProfileFile(path, pinned, sid);
+                            byte[] writtenHash = null;
+                            try
+                            {
+                                writtenHash = CredentialStamp(bytes);
+                                if (!CanWriteCredential(CredentialExpectation.Present, writtenHash,
+                                    actual == null ? CredentialObservation.NotFound : CredentialObservation.Found, actual, true))
+                                    throw new Failure("failed");
+                                AssertProfilePin(request);
+                            }
+                            finally
+                            {
+                                if (actual != null) Array.Clear(actual, 0, actual.Length);
+                                if (writtenHash != null) Array.Clear(writtenHash, 0, writtenHash.Length);
+                            }
                         }
                     },
                     delegate {
@@ -1838,7 +2171,7 @@ public static class AutoCodeWindowsCredentials
             while (true)
             {
                 string key = ReadString();
-                if (fields.ContainsKey(key) || fields.Count >= 7)
+                if (fields.ContainsKey(key) || fields.Count >= 8)
                     throw new Failure("invalid");
                 Expect(':');
                 SkipWhitespace();

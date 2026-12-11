@@ -7,6 +7,7 @@ type ProfileRefresh = {
 
 export function createCombinedRefresh(
     current: () => ProfileRefresh, active: () => boolean, profileStatus: (message: string) => void,
+    guard?: { begin(): Promise<boolean>; end(): void },
 ): (refreshSettings: () => Promise<void>) => Promise<void> {
     let pending = false
     return async (refreshSettings): Promise<void> => {
@@ -14,6 +15,11 @@ export function createCombinedRefresh(
         pending = true
         const previous = current()
         try {
+            if (guard && !await guard.begin()) {
+                if (active()) profileStatus("Refresh canceled; private profile inputs remain.")
+                return
+            }
+            if (!active()) return
             try { await refreshSettings() } catch {}
             if (!active()) return
             profileStatus("Refreshing profiles.")
@@ -28,7 +34,7 @@ export function createCombinedRefresh(
         } catch {
             if (active()) profileStatus("Profiles could not be refreshed. Check Credentials for details.")
         } finally {
-            pending = false
+            try { guard?.end() } finally { pending = false }
         }
     }
 }

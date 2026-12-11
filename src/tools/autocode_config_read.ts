@@ -4,6 +4,8 @@ import { configRead, formatPath, getParser, parseKeyPath, resolvePath } from "./
 import { configModeFromExtension } from "./config/adapter"
 import { createRetryResponse } from "@/utils/tools"
 import { expandGlob } from "@/utils/glob"
+import { readConfigForDisplay } from "@/credentials/config-display"
+import { redactCredentialConfig } from "@/credentials/config-profiles"
 
 export function createAutocodeConfigReadTool() {
   return tool({
@@ -51,7 +53,7 @@ export function createAutocodeConfigReadTool() {
 
         let raw: string
         try {
-          raw = await readFile(absolute, "utf8")
+          raw = await readConfigForDisplay(absolute, (): Promise<string> => readFile(absolute, "utf8"))
         } catch {
           continue
         }
@@ -59,7 +61,7 @@ export function createAutocodeConfigReadTool() {
         const parser = getParser(mode)
         let value: unknown
         try {
-          value = parser.parse(raw)
+          value = redactCredentialConfig(parser.parse(raw))
         } catch {
           continue
         }

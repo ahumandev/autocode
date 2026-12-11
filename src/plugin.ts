@@ -1,4 +1,6 @@
+#!/usr/bin/env node
 import { Plugin as OpenCodePlugin, type Agent } from "@opencode/plugin"
+export { runAutocodeCli, runCredentialsCli } from "./credentials-cli"
 import type { Dirent } from "node:fs"
 import { readFile, readdir } from "node:fs/promises"
 import { homedir } from "node:os"

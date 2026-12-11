@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
 import { posix } from "node:path"
+import defaultAutocodeConfig from "../default-autocode.jsonc" with { type: "json" }
 import { DEFAULT_MEMORY_DIRECTORY, resolveMemoryDirectory, resolveMemoryIndexPath } from "./memory_directory"
 
 describe("memory directory resolution", () => {
     test("uses the default for omitted, undefined, and blank directories", () => {
         expect(DEFAULT_MEMORY_DIRECTORY).toBe(".opencode/autocode/memory")
+        expect(DEFAULT_MEMORY_DIRECTORY).toBe(defaultAutocodeConfig.autocode.memory.directory)
         expect(resolveMemoryDirectory("/project")).toBe("/project/.opencode/autocode/memory")
         for (const directory of [undefined, "", " \t\n"]) {
             expect(resolveMemoryDirectory("/project", directory)).toBe("/project/.opencode/autocode/memory")

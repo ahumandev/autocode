@@ -9,6 +9,39 @@ function deferred<T>(): { promise: Promise<T>; resolve(value: T): void } {
 }
 
 describe("combined manual refresh", () => {
+    test("cancels before either read and releases the private-input guard", async () => {
+        const decision = deferred<boolean>()
+        const calls: string[] = []
+        const messages: string[] = []
+        const current = { refresh: async (): Promise<ProfileRefreshResult> => { calls.push("profiles"); return "success" },
+            settled: async (): Promise<ProfileRefreshResult> => "success" }
+        const run = createCombinedRefresh(() => current, () => true, (message): void => { messages.push(message) }, {
+            begin: (): Promise<boolean> => { calls.push("confirm"); return decision.promise },
+            end: (): void => { calls.push("release") },
+        })
+        const operation = run(async (): Promise<void> => { calls.push("settings") })
+        await run(async (): Promise<void> => { calls.push("duplicate") })
+        expect(calls).toEqual(["confirm"])
+        decision.resolve(false)
+        await operation
+        expect(calls).toEqual(["confirm", "release"])
+        expect(messages).toEqual(["Refresh canceled; private profile inputs remain."])
+    })
+
+    test("releases the guard after confirmed refresh and independent failures", async () => {
+        const calls: string[] = []
+        const messages: string[] = []
+        const current = { refresh: async (): Promise<ProfileRefreshResult> => { calls.push("profiles"); return "failed" },
+            settled: async (): Promise<ProfileRefreshResult> => "success" }
+        const run = createCombinedRefresh(() => current, () => true, (message): void => { messages.push(message) }, {
+            begin: async (): Promise<boolean> => { calls.push("confirm-and-clear"); return true },
+            end: (): void => { calls.push("release") },
+        })
+        await run(async (): Promise<void> => { calls.push("settings"); throw new Error("Synthetic failure") })
+        expect(calls).toEqual(["confirm-and-clear", "settings", "profiles", "release"])
+        expect(messages).toEqual(["Refreshing profiles.", "Profiles could not be refreshed. Check Credentials for details."])
+    })
+
     test("runs settings before profiles, reports failures independently, and blocks duplicate requests", async () => {
         const settings = deferred<void>()
         const profiles = deferred<ProfileRefreshResult>()

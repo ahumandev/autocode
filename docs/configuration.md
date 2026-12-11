@@ -10,17 +10,19 @@ AutoCode reads optional JSONC configuration from global OpenCode configuration f
 | 2          | `.opencode/autocode.jsonc` in the OpenCode worktree                                  | Project or worktree settings override matching global values.             |
 | 3          | `.opencode/autocode.jsonc` in the active directory, when different from the worktree | Directory-specific settings override matching worktree and global values. |
 
+Credential provider policy is global-only; see [Profile credentials](credentials.md#global-config) for the config root and `autocode.credentials`.
+
 ### Configuration keys
 
 | Key                                   | Type             | Description                                                                                         | Default                                          |
 | ------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------ |
-| `autocode.skills.freeze`              | boolean          | Strictly skips first-run extraction and all generated-root mutation; stale generated skills remain. | `false`                                          |
 | `autocode.sandbox.sync_method`        | string           | Sandbox sync strategy. Valid values are`auto`, `overlayfs`, `reflink`, and `copy`.                  | Unset.                                           |
 | `autocode.sandbox.distro.cache_path`  | string           | Optional sandbox distribution cache path.                                                           | Unset.                                           |
 | `autocode.sandbox.distro.expire`      | string or number | Optional sandbox distribution expiry value.                                                         | Unset.                                           |
 | `autocode.tier`                       | string           | Selects a named tier set from`autocode.tiers`.                                                      | No selected set.                                 |
 | `autocode.tiers.<set>.<tier>.model`   | string           | Optional model override for a tier in a tier set.                                                   | Uses the agent or OpenCode default when omitted. |
 | `autocode.tiers.<set>.<tier>.variant` | string           | Optional variant override for a tier in a tier set.                                                 | Uses the agent or OpenCode default when omitted. |
+| `autocode.credentials.provider`       | string           | Global credential provider: `text`, `windows`, `linux`, or `auto`. See [Profile credentials](credentials.md#global-config). | `text` |
 | `permissions`                           | rule array       | Ordered `{ action, resource, effect }` rules; use `external_directory` for external paths.          | `[]`                                             |
 
 OpenCode applies a last-matching-rule-wins model to permissions. Place broad defaults first and exceptions later. V2 actions include `shell` (formerly `bash`), `subagent` (formerly `task`), and `edit` (for writes and patches). External paths require `external_directory` approval before `read` or `edit` checks.
@@ -61,9 +63,7 @@ AUTOCODE_WEB_URL="https://app.example.com"
 
 #### Skills
 
-Set `autocode.skills.freeze` to `true` to strictly skip first-run extraction and every generated-root mutation. Existing stale generated skills remain until manually removed or a later unfrozen startup updates them.
-
-OpenCode's top-level `skills` setting is separate from `autocode.skills`. In V2, list extra local paths and URLs together in order; do not use the V1 `skills.paths` and `skills.urls` object:
+In OpenCode's top-level `skills` setting, list extra local paths and URLs together in order; do not use the V1 `skills.paths` and `skills.urls` object:
 
 ```jsonc
 {
@@ -98,9 +98,6 @@ Tier assignment requirements:
 ```jsonc
 {
   "autocode": {
-    "skills": {
-      "freeze": false
-    },
     "tier": "openai",
     "tiers": {
       "openai": {
@@ -149,19 +146,9 @@ Replace `{db_key}` with letters, digits, or underscores. Environment lookup is c
 
 ### REST authentication
 
-For REST tools that use `rest_key`, authentication is resolved in this order:
+For REST tools, an explicit request `Authorization` header takes precedence. Otherwise, when `rest_key` is provided, AutoCode uses the stored profile's `authorization` value or builds HTTP Basic authentication from both its `username` and `password`.
 
-1. An explicit request `Authorization` header is used when provided.
-2. Otherwise, AutoCode uses `AUTOCODE_REST_<KEY>_AUTHORIZATION`.
-3. Otherwise, it builds HTTP Basic authentication from both `AUTOCODE_REST_<KEY>_USERNAME` and `AUTOCODE_REST_<KEY>_PASSWORD`.
-
-Replace `<KEY>` with the `rest_key` in uppercase. For example, for `rest_key: billing`:
-
-```sh
-AUTOCODE_REST_BILLING_AUTHORIZATION="Bearer <token>"
-```
-
-Use either the raw `Authorization` variable or the username/password pair; do not place real credentials in project files.
+Manage REST profiles with `autocode credentials`; see [Profile credentials](credentials.md). Do not place real credentials in project files.
 
 ### SSH tool suite
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import * as guestActions from "./guest-actions.js"
 import { mountProfiles } from "./profiles-view.js"
-import type { AutoChamberTransport, ProfileDelete, ProfileKind, ProfilesSnapshot, ProfileWrite } from "./transport.js"
+import type { AutoChamberTransport, ProfileDelete, ProfileKind, ProfilesSnapshot, ProfileWrite, UiResult } from "./transport.js"
 
 class FakeElement {
     constructor(readonly tag: string = "") {}
@@ -102,7 +102,7 @@ describe("credential profile autocomplete", (): void => {
             values: { host: "example.test", agent: "agent" } },
         { kind: "db", id: "DATA", provider: "text", writable: true, revision: "db-rev", issues: [],
             fields: { connection: true, username: true, password: true },
-            values: { connection: "postgres://localhost/example", username: "operator" } },
+            values: { username: "operator" } },
     ]
     const snapshot: ProfilesSnapshot = {
         policy: "auto", createDestination: "text", profiles, writable: true, issues: [], plaintextDisposition: "unknown",
@@ -118,6 +118,11 @@ describe("credential profile autocomplete", (): void => {
         input.trigger("input")
     }
 
+    function suggestionIds(root: FakeElement): string[] {
+        return required(root, (node): boolean => node.tag === "datalist" && node.id === "credential-profile-ids")
+            .children.map((node): string => node.value)
+    }
+
     test.each([
         { kind: "rest" as const, id: "API", revision: "rest-rev" },
         { kind: "ssh" as const, id: "MY_SERVER", revision: "ssh-rev" },
@@ -125,9 +130,13 @@ describe("credential profile autocomplete", (): void => {
     ])("confirms $kind deletion and refreshes without deleting other profiles", async ({ kind, id, revision }): Promise<void> => {
         const root = new FakeElement()
         const deleted: ProfileDelete[] = []
-        let current = snapshot
+        const selected = profiles.find((row): boolean => row.kind === kind)
+        const otherKind = profiles.find((row): boolean => row.kind !== kind)
+        if (!selected || !otherKind) throw new Error("Synthetic profile unavailable")
+        const initial: ProfilesSnapshot = { ...snapshot, profiles: [...profiles, { ...selected, id: "KEEP" }, { ...otherKind, id }] }
+        let current = initial
         let reads = 0
-        const transport = service(snapshot, [])
+        const transport = service(initial, [])
         transport.readProfiles = async () => { reads++; return { ok: true, value: current } }
         transport.deleteProfile = async (request) => {
             deleted.push(request)
@@ -136,13 +145,15 @@ describe("credential profile autocomplete", (): void => {
         }
         const dispose = mountProfiles(root as unknown as HTMLElement, transport)
         await dispose.settled()
-        choose(root, kind, id)
+        choose(root, kind, id.toLowerCase().replaceAll("_", "-"))
         const update = required(root, (node): boolean => node.textContent === "Update")
         const del = required(root, (node): boolean => node.textContent === "Delete")
         expect(del.parent).toBe(update.parent)
+        expect(suggestionIds(root)).toEqual([id, "KEEP"])
         del.trigger("click")
         required(root, (node): boolean => node.textContent === "Cancel delete").trigger("click")
         expect(deleted).toHaveLength(0)
+        expect(suggestionIds(root)).toEqual([id, "KEEP"])
         del.trigger("click")
         required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
         await Promise.resolve()
@@ -150,21 +161,184 @@ describe("credential profile autocomplete", (): void => {
         await dispose.settled()
         expect(deleted).toEqual([{ kind, id, provider: "text", revision, confirmed: true }])
         expect(reads).toBe(2)
-        expect(current.profiles).toHaveLength(2)
+        expect(current.profiles).toHaveLength(4)
+        expect(suggestionIds(root)).toEqual(["KEEP"])
+        expect(control(root, "Profile ID").value).toBe("")
+        expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(0)
+        const kinds = control(root, "Profile kind")
+        kinds.value = otherKind.kind
+        kinds.trigger("change")
+        expect(suggestionIds(root)).toContain(id)
+        expect(suggestionIds(root)).toContain(otherKind.id)
         dispose()
     })
 
-    test("shows a safe deletion failure", async (): Promise<void> => {
+    test.each([
+        { kind: "rest" as const, id: "API", failure: "failed" },
+        { kind: "rest" as const, id: "API", failure: "thrown" },
+        { kind: "ssh" as const, id: "MY_SERVER", failure: "failed" },
+        { kind: "ssh" as const, id: "MY_SERVER", failure: "thrown" },
+        { kind: "db" as const, id: "DATA", failure: "failed" },
+        { kind: "db" as const, id: "DATA", failure: "thrown" },
+    ])("keeps $kind suggestions read-only after $failure deletion", async ({ kind, id, failure }): Promise<void> => {
         const root = new FakeElement()
         const transport = service(snapshot, [])
-        transport.deleteProfile = async () => ({ ok: false, issue: { code: "failed" } })
+        transport.deleteProfile = async () => {
+            if (failure === "thrown") throw new Error("synthetic failure")
+            return { ok: false, issue: { code: "failed" } }
+        }
         const dispose = mountProfiles(root as unknown as HTMLElement, transport)
         await dispose.settled()
-        choose(root, "db", "DATA")
+        choose(root, kind, id)
+        expect(suggestionIds(root)).toEqual([id])
         required(root, (node): boolean => node.textContent === "Delete").trigger("click")
         required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
         await Promise.resolve()
         expect(required(root, (node): boolean => node.textContent === "The operation failed. Refresh before writing again.")).toBeDefined()
+        expect(suggestionIds(root)).toEqual([id])
+        choose(root, kind, id)
+        expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(0)
+        expect(await dispose.refresh()).toBe("success")
+        expect(suggestionIds(root)).toEqual([id])
+        choose(root, kind, id)
+        expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(1)
+        dispose()
+    })
+
+    test("keeps a different provider's profile with the same kind and ID", async (): Promise<void> => {
+        const root = new FakeElement()
+        const initial: ProfilesSnapshot = { ...snapshot, profiles: [...snapshot.profiles,
+            { ...profiles[0], provider: "windows", revision: "other-rev" }] }
+        const transport = service(initial, [])
+        let reads = 0
+        let resolveRead: ((result: UiResult<ProfilesSnapshot>) => void) | undefined
+        transport.readProfiles = () => {
+            if (++reads === 1) return Promise.resolve({ ok: true, value: initial })
+            return new Promise((resolve): void => { resolveRead = resolve })
+        }
+        transport.deleteProfile = async () => ({ ok: true, value: undefined })
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport)
+        await dispose.settled()
+        expect(suggestionIds(root)).toEqual(["API"])
+        choose(root, "rest", "API")
+        required(root, (node): boolean => node.textContent === "Delete").trigger("click")
+        required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
+        await Promise.resolve()
+        expect(suggestionIds(root)).toEqual(["API"])
+        if (!resolveRead) throw new Error("Synthetic refresh unavailable")
+        resolveRead({ ok: true, value: { ...initial, profiles: initial.profiles.filter(
+            (row): boolean => row.kind !== "rest" || row.provider !== "text",
+        ) } })
+        await dispose.settled()
+        expect(suggestionIds(root)).toEqual(["API"])
+        choose(root, "rest", "API")
+        expect(required(root, (node): boolean => node.textContent.includes("provider: windows"))).toBeDefined()
+        dispose()
+    })
+
+    test.each([
+        { kind: "rest" as const, id: "API" },
+        { kind: "ssh" as const, id: "MY_SERVER" },
+        { kind: "db" as const, id: "DATA" },
+    ])("removes $kind immediately and accepts identical post-delete recreation", async ({ kind, id }): Promise<void> => {
+        const root = new FakeElement()
+        const transport = service(snapshot, [])
+        let resolveRead: ((result: UiResult<ProfilesSnapshot>) => void) | undefined
+        let reads = 0
+        transport.readProfiles = () => {
+            if (++reads === 1) return Promise.resolve({ ok: true, value: snapshot })
+            return new Promise((resolve): void => { resolveRead = resolve })
+        }
+        transport.deleteProfile = async () => ({ ok: true, value: undefined })
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport)
+        await dispose.settled()
+        choose(root, kind, id.toLowerCase().replaceAll("_", "-"))
+        const privateInput = control(root, `New ${kind === "rest" ? "Authorization" : "Password"}`)
+        privateInput.value = "synthetic-private"
+        required(root, (node): boolean => node.textContent === "Delete").trigger("click")
+        required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
+        expect(privateInput.value).toBe("")
+        await Promise.resolve()
+        expect(suggestionIds(root)).not.toContain(id)
+        expect(control(root, "Profile ID").value).toBe("")
+        expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(0)
+        if (!resolveRead) throw new Error("Synthetic refresh unavailable")
+        resolveRead({ ok: true, value: snapshot })
+        expect(await dispose.settled()).toBe("success")
+        expect(suggestionIds(root)).toContain(id)
+        dispose()
+    })
+
+    test("serializes a pre-delete read and rejects its stale confirmation", async (): Promise<void> => {
+        const root = new FakeElement()
+        const transport = service(snapshot, [])
+        const deleted: ProfileDelete[] = []
+        let resolveRead: ((result: UiResult<ProfilesSnapshot>) => void) | undefined
+        let reads = 0
+        transport.readProfiles = () => {
+            reads++
+            if (reads === 1) return Promise.resolve({ ok: true, value: snapshot })
+            if (reads === 2) return new Promise((resolve): void => { resolveRead = resolve })
+            return Promise.resolve({ ok: true, value: { ...snapshot, profiles: snapshot.profiles.filter(
+                (row): boolean => row.kind !== "ssh",
+            ) } })
+        }
+        transport.deleteProfile = async (request) => { deleted.push(request); return { ok: true, value: undefined } }
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport)
+        await dispose.settled()
+        choose(root, "ssh", "my-server")
+        required(root, (node): boolean => node.textContent === "Delete").trigger("click")
+        const oldConfirm = required(root, (node): boolean => node.textContent === "Confirm delete")
+        const oldRead = dispose.refresh()
+        oldConfirm.trigger("click")
+        expect(deleted).toHaveLength(0)
+        if (!resolveRead) throw new Error("Synthetic refresh unavailable")
+        resolveRead({ ok: true, value: snapshot })
+        expect(await oldRead).toBe("success")
+        oldConfirm.trigger("click")
+        expect(deleted).toHaveLength(0)
+        choose(root, "ssh", "my-server")
+        required(root, (node): boolean => node.textContent === "Delete").trigger("click")
+        required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
+        await Promise.resolve()
+        await dispose.settled()
+        expect(deleted).toHaveLength(1)
+        expect(deleted[0].id).toBe("MY_SERVER")
+        expect(suggestionIds(root)).not.toContain("MY_SERVER")
+        dispose()
+    })
+
+    test.each([
+        { kind: "rest" as const, id: "API", failure: "failed" },
+        { kind: "rest" as const, id: "API", failure: "thrown" },
+        { kind: "ssh" as const, id: "MY_SERVER", failure: "failed" },
+        { kind: "ssh" as const, id: "MY_SERVER", failure: "thrown" },
+        { kind: "db" as const, id: "DATA", failure: "failed" },
+        { kind: "db" as const, id: "DATA", failure: "thrown" },
+    ])("retains remaining $kind suggestions after $failure post-delete refresh", async ({ kind, id, failure }): Promise<void> => {
+        const root = new FakeElement()
+        const selected = profiles.find((row): boolean => row.kind === kind)
+        if (!selected) throw new Error("Synthetic profile unavailable")
+        const initial: ProfilesSnapshot = { ...snapshot, profiles: [...profiles, { ...selected, id: "KEEP" }] }
+        const transport = service(initial, [])
+        let reads = 0
+        transport.readProfiles = async () => {
+            if (++reads === 1) return { ok: true, value: initial }
+            if (failure === "thrown") throw new Error("synthetic failure")
+            return { ok: false, issue: { code: "failed" } }
+        }
+        transport.deleteProfile = async () => ({ ok: true, value: undefined })
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport)
+        await dispose.settled()
+        choose(root, kind, id)
+        required(root, (node): boolean => node.textContent === "Delete").trigger("click")
+        required(root, (node): boolean => node.textContent === "Confirm delete").trigger("click")
+        await Promise.resolve()
+        await dispose.settled()
+        expect(suggestionIds(root)).toEqual(["KEEP"])
+        expect(required(root, (node): boolean => node.textContent === "The operation failed.")).toBeDefined()
+        choose(root, kind, "KEEP")
+        expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(0)
         dispose()
     })
 
@@ -209,7 +383,7 @@ describe("credential profile autocomplete", (): void => {
         dispose()
     })
 
-    test("shows DB connection and username, masks password, and updates without write confirmation", async (): Promise<void> => {
+    test("masks DB connection and password while allowing updates", async (): Promise<void> => {
         const writes: ProfileWrite[] = []
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service(snapshot, writes))
@@ -219,8 +393,8 @@ describe("credential profile autocomplete", (): void => {
         expect(all(form, (node): boolean => node.textContent === "Confirm this profile write.")).toHaveLength(0)
         expect(all(form, (node): boolean => node.type === "checkbox")).toHaveLength(1)
         const connection = control(root, "New Connection")
-        expect(connection.value).toBe("postgres://localhost/example")
-        expect(connection.type).toBe("text")
+        expect(connection.value).toBe("")
+        expect(connection.type).toBe("password")
         expect(control(root, "New Username").value).toBe("operator")
         const password = control(root, "New Password")
         expect(password.type).toBe("password")
@@ -231,7 +405,7 @@ describe("credential profile autocomplete", (): void => {
         expect(connection.value).toBe("")
         action.value = "keep"
         action.trigger("change")
-        expect(connection.value).toBe("postgres://localhost/example")
+        expect(connection.value).toBe("")
         action.value = "set"
         action.trigger("change")
         connection.value = "postgres://localhost/updated"
@@ -276,7 +450,7 @@ describe("credential profile autocomplete", (): void => {
         const input = control(root, `New ${secret}`)
         expect(input.value).toBe("")
         expect(input.placeholder).toContain("configured; unchanged")
-        expect(input.type).toBe(kind === "rest" ? "text" : "password")
+        expect(input.type).toBe("password")
         expect(input.disabled).toBe(true)
         const action = control(root, `Action for ${secret}`)
         action.value = "set"
@@ -298,7 +472,10 @@ describe("credential profile autocomplete", (): void => {
         const actions = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service(snapshot, []), undefined, undefined, undefined, undefined, actions as unknown as HTMLElement)
         await dispose.settled()
-        expect(actions.children.map((item): string => item.textContent)).toEqual(["Create REST profile", "Create SSH profile", "Create DB profile"])
+        expect(actions.children).toHaveLength(0)
+        for (const kind of ["REST", "SSH", "DB"]) {
+            expect(all(root, (node): boolean => node.tag === "button" && node.textContent === `Create ${kind} profile`)).toHaveLength(0)
+        }
         expect(all(root, (node): boolean => node.tag === "ul")).toHaveLength(0)
         expect(all(root, (node): boolean => /^(REST|SSH|DB) profiles$/.test(node.textContent))).toHaveLength(0)
         expect(control(root, "Profile ID").attributes.get("list")).toBe("credential-profile-ids")
@@ -342,7 +519,7 @@ describe("credential profile autocomplete", (): void => {
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service({ ...snapshot, createDestination: undefined }, []))
         await dispose.settled()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(required(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         choose(root, "rest", "api")
         expect(required(root, (node): boolean => node.textContent === "Update REST profile")).toBeDefined()
         dispose()
@@ -353,7 +530,7 @@ describe("credential profile autocomplete", (): void => {
         const dispose = mountProfiles(root as unknown as HTMLElement, service(snapshot, []), undefined, undefined, undefined, undefined, undefined,
             (): never => { throw new Error("synthetic notification failure") })
         expect(await dispose.settled()).toBe("success")
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(false)
+        expect(control(root, "Profile ID")).toBeDefined()
         dispose()
     })
 
@@ -369,7 +546,7 @@ describe("credential profile autocomplete", (): void => {
         expect(await dispose.settled()).toBe("success")
         expect(await dispose.refresh()).toBe("failed")
         expect(notifications).toEqual([snapshot, undefined])
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(all(root, (node): boolean => node.attributes.get("aria-label") === "Profile ID")).toHaveLength(0)
         expect(required(root, (node): boolean => node.textContent === "Access to the credential provider was denied.")).toBeDefined()
         dispose()
     })
@@ -387,7 +564,8 @@ describe("credential profile autocomplete", (): void => {
     })
 
     test.each([
-        { policy: "windows" as const, destination: "windows" as const, status: "windows: available for writing" },
+        { policy: "windows" as const, destination: "windows" as const, status: undefined },
+        { policy: "auto" as const, destination: "windows" as const, status: undefined },
         { policy: "text" as const, destination: "text" as const, status: "text: available for writing" },
         { policy: "linux" as const, destination: undefined, status: "linux: read-only" },
         { policy: "auto" as const, destination: "text" as const, status: "text: available for writing" },
@@ -401,9 +579,15 @@ describe("credential profile autocomplete", (): void => {
         ] }
         const dispose = mountProfiles(root as unknown as HTMLElement, service(current, []))
         await dispose.settled()
-        expect(required(root, (node): boolean => node.textContent === status)).toBeDefined()
+        if (status === undefined) {
+            expect(all(root, (node): boolean => node.textContent === "windows: available for writing")).toHaveLength(0)
+            if (policy === "auto") expect(required(root, (node): boolean => node.textContent === "Policy: auto")).toBeDefined()
+        } else {
+            expect(required(root, (node): boolean => node.textContent === status)).toBeDefined()
+            expect(required(root, (node): boolean => node.textContent === `Policy: ${policy}`)).toBeDefined()
+        }
         const statuses = all(root, (node): boolean => /^(windows|linux|text): (available|unavailable|read-only)/.test(node.textContent))
-        expect(statuses.length).toBe(destination === undefined && policy === "auto" ? 0 : 1)
+        expect(statuses.length).toBe(status === undefined || (destination === undefined && policy === "auto") ? 0 : 1)
         dispose()
     })
 
@@ -417,7 +601,7 @@ describe("credential profile autocomplete", (): void => {
         const dispose = mountProfiles(root as unknown as HTMLElement, service(current, []))
         await dispose.settled()
         expect(required(root, (node): boolean => node.textContent === status)).toBeDefined()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(required(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         dispose()
     })
 
@@ -431,7 +615,7 @@ describe("credential profile autocomplete", (): void => {
             }
             const dispose = mountProfiles(root as unknown as HTMLElement, service(current, []))
             await dispose.settled()
-            expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+            expect(required(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
             choose(root, "rest", "api")
             expect(all(root, (node): boolean => node.tag === "form")).toHaveLength(0)
             dispose()
@@ -444,7 +628,7 @@ describe("credential profile autocomplete", (): void => {
             providers: undefined, resolvedProvider: "windows", plaintextDisposition: "not-required" }
         const dispose = mountProfiles(root as unknown as HTMLElement, service(current, []))
         await dispose.settled()
-        expect(required(root, (node): boolean => node.textContent === "Create REST profile").disabled).toBe(true)
+        expect(required(root, (node): boolean => node.textContent === "No service-selected credential destination is available for creation.")).toBeDefined()
         dispose()
     })
 
@@ -454,6 +638,7 @@ describe("credential profile autocomplete", (): void => {
         { kind: "db" as const, fields: ["Connection"] },
     ])("requires text consent but no write confirmation when creating $kind", async ({ kind, fields }): Promise<void> => {
         const writes: ProfileWrite[] = []
+        const value = kind === "db" ? "postgres://localhost/example" : "synthetic-value"
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service(snapshot, writes))
         await dispose.settled()
@@ -465,16 +650,16 @@ describe("credential profile autocomplete", (): void => {
         expect(all(form, (node): boolean => node.textContent === "Confirm this profile write.")).toHaveLength(0)
         for (const field of fields) {
             const input = control(form, `New ${field}`)
-            expect(input.type).toBe("text")
+            expect(input.type).toBe(field === "Authorization" || field === "Connection" ? "password" : "text")
             expect(input.disabled).toBe(false)
-            input.value = "synthetic-value"
+            input.value = value
             input.trigger("input")
         }
         form.trigger("submit")
         expect(writes).toHaveLength(0)
         for (const field of fields) {
             const input = control(form, `New ${field}`)
-            input.value = "synthetic-value"
+            input.value = value
             input.trigger("input")
         }
         checks[0].checked = true

@@ -1,19 +1,20 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { Buffer } from "node:buffer"
+import { createHmac, randomBytes } from "node:crypto"
 
 import defaultAutocodeConfig from "./default-autocode.jsonc" with { type: "json" }
 import { resolveOpenCodePaths } from "./utils/paths"
-import { createJsoncDocumentEditor } from "./tools/config/json"
 import type { PermissionRule } from "./utils/permissions"
 import { CREDENTIAL_PROVIDER_POLICIES, isCredentialProviderPolicy, type CredentialPolicy } from "./credentials/types"
-import { DEFAULT_MEMORY_DIRECTORY } from "./utils/memory_directory"
+import { validateCredentialConfigBranches, type CredentialConfigBranches } from "./credentials/config-profiles"
 
 const MODEL_TIERS = ["cheap", "fast", "operator", "context", "balanced", "smart", "spy"] as const
 const PERMISSION_ACTIONS = ["ask", "allow", "deny"] as const
 const SANDBOX_SYNC_METHODS = ["auto", "overlayfs", "reflink", "copy"] as const
-export const DEFAULT_CREDENTIAL_PROVIDER = "auto"
-const SKILL_CATEGORIES: readonly SkillCategory[] = ["bash", "code", "design", "test"]
+const defaultCredentialProvider: unknown = defaultAutocodeConfig.autocode.credentials.provider
+if (!isCredentialProviderPolicy(defaultCredentialProvider)) throw new Error("autocode: invalid bundled default credentials provider")
+export const DEFAULT_CREDENTIAL_PROVIDER = defaultCredentialProvider
 
 export type ModelTier = (typeof MODEL_TIERS)[number]
 export type TierConfig = { model?: string; variant?: string }
@@ -28,16 +29,11 @@ export type AutocodeSandboxConfig = {
 export type AutocodeMemoryConfig = { directory: string }
 export type AutocodeSessionConfig = { create_url: string }
 
-export type SkillCategory = "bash" | "code" | "design" | "test"
-export type SkillsConfig = Partial<Record<SkillCategory, string[]>> & { freeze?: boolean }
-export const DEFAULT_SKILLS: SkillsConfig = { ...defaultAutocodeConfig.autocode.skills }
-
 export type AutocodeConfig = {
     tiers: Partial<Record<ModelTier, TierConfig>>
     externalDirectories: ExternalDirectoryRules
     externalDirectoryPermissions: PermissionRule[]
     sandbox: AutocodeSandboxConfig
-    skills: SkillsConfig | undefined
     memory: AutocodeMemoryConfig
     session: AutocodeSessionConfig
     credentials: CredentialPolicy
@@ -50,7 +46,8 @@ export type AutocodeConfigCandidate = {
     kind: "autocode"
 }
 export type AutocodeConfigCandidateDetail = AutocodeConfigCandidate & (
-    | { state: "missing" | "unreadable" }
+    | { state: "missing" }
+    | { state: "unreadable"; validity?: "valid" | "invalid"; revision?: string; credentialProvider?: CredentialPolicy["provider"] }
     | { state: "invalid"; bytes: Buffer; raw: string; document?: unknown }
     | { state: "valid"; bytes: Buffer; raw: string; document: unknown }
 )
@@ -79,7 +76,6 @@ export type AutocodeConfigDetails = {
 export interface ConfigFileSystem {
     readFileSync(path: string, encoding: "utf-8"): string
     ensureFileSync(path: string, contents: string): void
-    writeFileSync(path: string, contents: string): void
 }
 
 const defaultFs: ConfigFileSystem = {
@@ -92,31 +88,30 @@ const defaultFs: ConfigFileSystem = {
         mkdirSync(dirname(path), { recursive: true })
         writeFileSync(path, contents)
     },
-    writeFileSync: (path, contents) => writeFileSync(path, contents),
 }
 
-const DEFAULT_AUTOCODE_CONFIG = `${JSON.stringify(
-        {
-            ...defaultAutocodeConfig,
-            autocode: {
-                ...defaultAutocodeConfig.autocode,
-                skills: DEFAULT_SKILLS,
-            },
-        },
-        null,
-        4,
-    )}\n`
+const DEFAULT_AUTOCODE_CONFIG = `${JSON.stringify(defaultAutocodeConfig, null, 4)}\n`
+const REVISION_SECRET = randomBytes(32)
+
+export function settingsRevision(file: string, bytes: Uint8Array | null): string {
+    const path = resolve(file)
+    const normalized = process.platform === "win32" ? path.toLowerCase() : path
+    const hash = createHmac("sha256", REVISION_SECRET).update("revision\0")
+        .update(JSON.stringify(normalized)).update("\0")
+    if (bytes === null) hash.update("missing")
+    else hash.update("present\0").update(bytes)
+    return hash.digest("base64url")
+}
 
 type AutocodeJsoncNew = {
     autocode?: {
         tier?: unknown
         tiers?: Record<string, unknown>
         sandbox?: unknown
-        skills?: unknown
         memory?: unknown
         session?: unknown
+        credentials?: unknown
     }
-    credentials?: unknown
     permissions?: unknown
 }
 
@@ -126,7 +121,6 @@ type ParsedAutocodeConfig = {
     externalDirectories?: ExternalDirectoryRules
     externalDirectoryPermissions?: PermissionRule[]
     sandbox?: AutocodeSandboxConfig
-    skills?: SkillsConfig
     memory?: AutocodeMemoryConfig
     session?: AutocodeSessionConfig
     credentials?: CredentialPolicy
@@ -169,12 +163,64 @@ function stripJsoncComments(raw: string): string {
         }
         result += raw[i++]
     }
-    // Strip trailing commas before } or ] (JSONC allows them)
-    return result.replace(/,(\s*[}\]])/g, "$1")
+    let cleaned = ""
+    let inString = false
+    let escaped = false
+    for (let index = 0; index < result.length; index++) {
+        const ch = result[index]
+        if (inString) {
+            cleaned += ch
+            if (escaped) escaped = false
+            else if (ch === "\\") escaped = true
+            else if (ch === '"') inString = false
+            continue
+        }
+        if (ch === '"') inString = true
+        if (ch === ",") {
+            let next = index + 1
+            while (next < result.length && /\s/.test(result[next])) next++
+            if (result[next] === "}" || result[next] === "]") continue
+        }
+        cleaned += ch
+    }
+    return cleaned
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function hasPrivateCredentialData(document: unknown): boolean {
+    const root = isRecord(document) ? document : undefined
+    const ac = isRecord(root?.autocode) ? root.autocode : undefined
+    return [root?.credentials, ac?.credentials].some((value): boolean => {
+        if (value === undefined) return false
+        return !isRecord(value) || Object.keys(value).some((key): boolean => key !== "provider")
+            || (Object.hasOwn(value, "provider") && !isCredentialProviderPolicy(value.provider))
+    })
+}
+
+function canExposeInvalidConfig(raw: string, bytes: Buffer): boolean {
+    // Escapes can hide credential keys, so ambiguous invalid documents stay private.
+    return !/\\|credent|password|authorization|keypass|secret|token/i.test(raw)
+        && bytes.equals(Buffer.from(raw, "utf8"))
+}
+
+export function inspectCredentialProfilePresence(raw: string): "present" | "absent" | "invalid" {
+    try {
+        const document: unknown = JSON.parse(stripJsoncComments(raw))
+        const root = isRecord(document) ? document : undefined
+        const ac = isRecord(root?.autocode) ? root.autocode : undefined
+        return [root?.credentials, ac?.credentials].some((value): boolean =>
+            isRecord(value) && ["text", "windows", "linux"].some((key): boolean => Object.hasOwn(value, key)))
+            ? "present" : "absent"
+    } catch {
+        return "invalid"
+    }
+}
+
+export function mayContainCredentialProfiles(raw: string): boolean {
+    return inspectCredentialProfilePresence(raw) !== "absent"
 }
 
 function collectTiers(value: unknown): Partial<Record<ModelTier, TierConfig>> | undefined {
@@ -229,36 +275,6 @@ function collectSessionConfig(value: unknown): AutocodeSessionConfig | undefined
     return { create_url: value.create_url }
 }
 
-function collectSkills(value: unknown, quiet: boolean = false): SkillsConfig | undefined {
-    if (value === undefined) return undefined
-    if (!isRecord(value)) {
-        if (!quiet) console.warn(`autocode: invalid skills config (expected object, got ${Array.isArray(value) ? "array" : typeof value})`)
-        return undefined
-    }
-    const result: SkillsConfig = {}
-    if ("freeze" in value) {
-        if (typeof value.freeze !== "boolean") {
-            if (!quiet) console.warn(`autocode: invalid skills.freeze (expected boolean, got ${JSON.stringify(value.freeze)}); falling back to false`)
-            result.freeze = false
-        } else {
-            result.freeze = value.freeze
-        }
-    }
-    if (!quiet && SKILL_CATEGORIES.some((category) => Array.isArray(value[category]))) {
-        warnLegacySkillsConfig()
-    }
-
-    return Object.keys(result).length > 0 ? result : undefined
-}
-
-let didWarnLegacySkillsConfig = false
-
-function warnLegacySkillsConfig(): void {
-    if (didWarnLegacySkillsConfig) return
-    didWarnLegacySkillsConfig = true
-    console.warn("autocode: legacy skills category arrays are deprecated and ignored")
-}
-
 export function mergeExternalDirectoryRules(base: ExternalDirectoryRules, next: ExternalDirectoryRules): ExternalDirectoryRules {
     const merged: ExternalDirectoryRules = { ...base }
 
@@ -273,42 +289,64 @@ export function mergeExternalDirectoryRules(base: ExternalDirectoryRules, next: 
     return merged
 }
 
-function collectCredentialPolicy(value: unknown): CredentialPolicy {
+function collectCredentialPolicy(value: unknown, allowBranches: boolean = false): CredentialPolicy {
     if (value === undefined) return { provider: DEFAULT_CREDENTIAL_PROVIDER }
-    if (isRecord(value) && Object.keys(value).every((key: string): boolean => key === "provider")) {
+    if (isRecord(value) && Object.keys(value).every((key: string): boolean =>
+        key === "provider" || (allowBranches && (key === "text" || key === "windows" || key === "linux")))) {
         const provider = Object.hasOwn(value, "provider") ? value.provider : DEFAULT_CREDENTIAL_PROVIDER
-        if (isCredentialProviderPolicy(provider)) return { provider }
+        if (isCredentialProviderPolicy(provider)) {
+            try {
+                if (allowBranches) validateCredentialConfigBranches(Object.fromEntries(
+                    Object.entries(value).filter(([key]): boolean => key !== "provider"),
+                ))
+                return { provider }
+            } catch {
+                // Credential values must not appear in configuration errors.
+            }
+        }
     }
 
-    throw new Error(`autocode: invalid global autocode.jsonc credentials policy; supported top-level credentials.provider values: ${CREDENTIAL_PROVIDER_POLICIES.join(", ")}`)
+    throw new Error(`autocode: invalid global autocode.jsonc credentials policy; supported autocode.credentials.provider values: ${CREDENTIAL_PROVIDER_POLICIES.join(", ")}`)
 }
 
 export function validateGlobalCredentialDocument(document: unknown): CredentialPolicy {
-    const root = document as AutocodeJsoncNew | null | undefined
-    const ac = root?.autocode
-    if (isRecord(ac) && Object.hasOwn(ac, "credentials")) {
-        throw new Error("autocode: global autocode.jsonc does not support autocode.credentials; move policy to top-level credentials.provider.")
-    }
-    return collectCredentialPolicy(root?.credentials)
+    const root = isRecord(document) ? document : undefined
+    const ac = isRecord(root?.autocode) ? root.autocode : undefined
+    if (ac && Object.hasOwn(ac, "credentials")) return collectCredentialPolicy(ac.credentials, true)
+    return collectCredentialPolicy(root && Object.hasOwn(root, "credentials") ? root.credentials : undefined)
 }
 
-function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolean = false, quiet: boolean = false): ParsedAutocodeConfig {
+export function parseGlobalCredentialProfiles(raw: string): CredentialConfigBranches {
+    try {
+        const document: unknown = JSON.parse(stripJsoncComments(raw))
+        validateGlobalCredentialDocument(document)
+        const root = isRecord(document) ? document : undefined
+        const ac = isRecord(root?.autocode) ? root.autocode : undefined
+        const credentials = isRecord(ac?.credentials) ? ac.credentials : {}
+        return validateCredentialConfigBranches(Object.fromEntries(
+            Object.entries(credentials).filter(([key]): boolean => key !== "provider"),
+        ))
+    } catch {
+        throw new Error("autocode: invalid global credential configuration")
+    }
+}
+
+function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolean = false): ParsedAutocodeConfig {
     let parsed: AutocodeJsoncNew
     try {
         parsed = JSON.parse(stripJsoncComments(raw))
-    } catch (err) {
-        throw new Error(`autocode: malformed JSONC in ${path}: ${(err as Error).message}`)
+    } catch {
+        throw new Error(`autocode: malformed JSONC in ${path}: invalid JSON syntax`)
     }
     const ac = parsed?.autocode
     const credentials = parseCredentials ? validateGlobalCredentialDocument(parsed) : undefined
     const externalDirectories = collectExternalDirectories(parsed.permissions)
     const externalDirectoryPermissions = collectExternalDirectoryPermissions(parsed.permissions)
     const sandbox = collectSandboxConfig(ac?.sandbox)
-    const skills = collectSkills(ac?.skills, quiet)
     const memory = collectMemoryConfig(ac?.memory)
     const session = collectSessionConfig(ac?.session)
 
-    if (!ac) return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
+    if (!ac) return { externalDirectories, externalDirectoryPermissions, sandbox, memory, session, credentials }
 
     if (isRecord(ac.tiers)) {
         return {
@@ -317,7 +355,6 @@ function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolea
             externalDirectories,
             externalDirectoryPermissions,
             sandbox,
-            skills,
             memory,
             session,
             credentials,
@@ -325,10 +362,10 @@ function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolea
     }
 
     if (typeof ac.tier === "string") {
-        return { tier: ac.tier, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
+        return { tier: ac.tier, externalDirectories, externalDirectoryPermissions, sandbox, memory, session, credentials }
     }
 
-    return { externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials }
+    return { externalDirectories, externalDirectoryPermissions, sandbox, memory, session, credentials }
 }
 
 function addCandidate(candidates: string[], path: string): void {
@@ -502,9 +539,12 @@ export async function loadAutocodeConfig(
     return result.config as AutocodeConfig
 }
 
-export async function loadAutocodeConfigDetails(context: AutocodeConfigContext): Promise<AutocodeConfigDetails> {
+export async function loadAutocodeConfigDetails(
+    context: AutocodeConfigContext,
+    detailedFs: Pick<typeof import("node:fs"), "existsSync" | "readFileSync"> = { existsSync, readFileSync },
+): Promise<AutocodeConfigDetails> {
     const coordinates = configCoordinates(context)
-    return resolveAutocodeConfig(coordinates?.[0], coordinates?.[1], defaultFs, true)
+    return resolveAutocodeConfig(coordinates?.[0], coordinates?.[1], defaultFs, true, detailedFs)
 }
 
 async function resolveAutocodeConfig(
@@ -512,6 +552,7 @@ async function resolveAutocodeConfig(
     directory: string | undefined,
     fs: ConfigFileSystem,
     detailed: boolean = false,
+    detailedFs: Pick<typeof import("node:fs"), "existsSync" | "readFileSync"> = { existsSync, readFileSync },
 ): Promise<AutocodeConfigDetails> {
     const globalConfigDirectory = resolveOpenCodePaths().globalConfigRoot
     const globalConfigPath = join(globalConfigDirectory, "autocode.jsonc")
@@ -521,7 +562,7 @@ async function resolveAutocodeConfig(
     let failure: AutocodeConfigDetails["failure"]
 
     // global defaults
-    const globalExisted = existsSync(globalConfigPath)
+    const globalExisted = detailedFs.existsSync(globalConfigPath)
     if (!detailed) {
         fs.ensureFileSync(globalConfigPath, DEFAULT_AUTOCODE_CONFIG)
     }
@@ -533,8 +574,7 @@ async function resolveAutocodeConfig(
     let externalDirectories: ExternalDirectoryRules = {}
     const externalDirectoryPermissions: PermissionRule[] = []
     let sandbox: AutocodeSandboxConfig = {}
-    let skills: SkillsConfig | undefined
-    let memory: AutocodeMemoryConfig = { directory: DEFAULT_MEMORY_DIRECTORY }
+    let memory: AutocodeMemoryConfig = { ...defaultAutocodeConfig.autocode.memory }
     let session: AutocodeSessionConfig = { ...defaultAutocodeConfig.autocode.session }
     let credentials: CredentialPolicy = { provider: DEFAULT_CREDENTIAL_PROVIDER }
     const selectableProviders: Record<string, string[]> = Object.create(null) as Record<string, string[]>
@@ -555,13 +595,16 @@ async function resolveAutocodeConfig(
     const record: TraceRecorder = (target, action, source, cause, permission): void => {
         if (detailed && !synthetic) trace.push({ target, action, ...(source ? { origin: source } : {}), ...(cause ? { cause } : {}), ...(permission ? { permission } : {}) })
     }
-    for (const group of groups) {
-        synthetic = false
+    const defaultGroup: ConfigCandidateGroup = { paths: [] }
+    for (const group of [defaultGroup, ...groups]) {
+        synthetic = group === defaultGroup
         let config: { path: string; raw: string } | undefined
         let bytes: Buffer | undefined
-        if (detailed && group.editable) {
+        if (synthetic) {
+            config = { path: "default-autocode.jsonc", raw: DEFAULT_AUTOCODE_CONFIG }
+        } else if (detailed && group.editable) {
             try {
-                bytes = readFileSync(group.paths[0])
+                bytes = detailedFs.readFileSync(group.paths[0])
                 config = { path: group.paths[0], raw: bytes.toString("utf8") }
             } catch (error) {
                 const missing = isRecord(error) && error.code === "ENOENT"
@@ -578,6 +621,23 @@ async function resolveAutocodeConfig(
             if (detailed && group.editable) captureSelectableProviders(group.editable.path)
             continue
         }
+        if (!synthetic && group.editable?.roles.includes("global") && inspectCredentialProfilePresence(config.raw) === "present") {
+            try {
+                if ((!detailed && fs !== defaultFs) || (detailed && detailedFs.readFileSync !== readFileSync)) {
+                    throw new Error("Secure configuration read unavailable")
+                }
+                const { readSecureAutocodeConfig } = await import("./credentials/plaintext")
+                const secure = await readSecureAutocodeConfig(config.path)
+                if (secure.status !== "found") throw new Error("Secure configuration read unavailable")
+                config = { path: config.path, raw: secure.contents }
+                if (detailed) bytes = Buffer.from(secure.contents, "utf8")
+            } catch {
+                if (!detailed) throw new Error("autocode: global configuration is not securely readable")
+                candidates.push({ ...group.editable, state: "unreadable" })
+                failure ??= { kind: "unreadable", file: resolve(config.path) }
+                continue
+            }
+        }
         let document: unknown
         let documentParsed = false
         let parsed: ParsedAutocodeConfig
@@ -586,11 +646,27 @@ async function resolveAutocodeConfig(
                 document = JSON.parse(stripJsoncComments(config.raw))
                 documentParsed = true
             }
-            parsed = parseAutocodeConfig(config.raw, config.path, config.path === globalConfigPath, detailed)
-            if (detailed && group.editable && !synthetic) candidates.push({ ...group.editable, state: "valid", bytes: bytes as Buffer, raw: config.raw, document })
+            parsed = parseAutocodeConfig(config.raw, config.path, synthetic || config.path === globalConfigPath)
+            if (detailed && group.editable && !synthetic) {
+                const root = isRecord(document) ? document : undefined
+                const ac = isRecord(root?.autocode) ? root.autocode : undefined
+                const policy = ac && Object.hasOwn(ac, "credentials") ? ac.credentials : root?.credentials
+                const provider = isRecord(policy) ? policy.provider : undefined
+                candidates.push(hasPrivateCredentialData(document)
+                    ? { ...group.editable, state: "unreadable", ...(group.editable.roles.includes("global")
+                        && inspectCredentialProfilePresence(config.raw) === "absent" && bytes
+                        ? { validity: "valid" as const, revision: settingsRevision(group.editable.path, bytes),
+                            ...(isCredentialProviderPolicy(provider) ? { credentialProvider: provider } : {}) } : {}) }
+                    : { ...group.editable, state: "valid", bytes: bytes as Buffer, raw: config.raw, document })
+            }
         } catch (error) {
             if (!detailed) throw error
-            if (group.editable && !synthetic) candidates.push({ ...group.editable, state: "invalid", bytes: bytes as Buffer, raw: config.raw, ...(documentParsed ? { document } : {}) })
+            if (group.editable && !synthetic) {
+                candidates.push(bytes && canExposeInvalidConfig(config.raw, bytes)
+                    ? { ...group.editable, state: "invalid", bytes, raw: config.raw, ...(documentParsed ? { document } : {}) }
+                    : { ...group.editable, state: "unreadable", ...(group.editable.roles.includes("global") && bytes
+                        ? { validity: "invalid" as const, revision: settingsRevision(group.editable.path, bytes) } : {}) })
+            }
             failure ??= { kind: "invalid", file: resolve(config.path) }
             continue
         }
@@ -600,10 +676,13 @@ async function resolveAutocodeConfig(
         const ac = isRecord(doc?.autocode) ? doc.autocode : undefined
         if (parsed.credentials) {
             credentials = parsed.credentials
-            if (isRecord(doc?.credentials) && Object.hasOwn(doc.credentials, "provider")) {
-                record(["credentials", "provider"], "set", origin(config.path, "credentials", "provider"))
+            const nestedCredentials = ac && Object.hasOwn(ac, "credentials")
+            const policy = nestedCredentials ? ac.credentials : doc?.credentials
+            const policyPath = nestedCredentials ? ["autocode", "credentials"] : ["credentials"]
+            if (isRecord(policy) && Object.hasOwn(policy, "provider")) {
+                record(["credentials", "provider"], "set", origin(config.path, ...policyPath, "provider"))
             } else if (detailed) {
-                record(["credentials", "provider"], "clear", undefined, origin(config.path, "credentials"))
+                record(["credentials", "provider"], "clear", undefined, origin(config.path, ...policyPath))
             }
         }
         if (parsed.tiers) {
@@ -632,7 +711,7 @@ async function resolveAutocodeConfig(
                 const selectedTiers = providerTiers[parsed.tier]
                 if (selectedTiers) {
                     selectedProvider = parsed.tier
-                    if (detailed) selectedProviderOrigin = origin(config.path, "autocode", "tier")
+                    if (detailed && !synthetic) selectedProviderOrigin = origin(config.path, "autocode", "tier")
                     tiers = { ...tiers, ...selectedTiers }
                     record(["selectedProvider"], "set", origin(config.path, "autocode", "tier"))
                     if (detailed) traceSelectedTiers(parsed.tier, selectedTiers, providerOrigins, origin(config.path, "autocode", "tier"), record)
@@ -652,7 +731,7 @@ async function resolveAutocodeConfig(
             const selectedTiers = providerTiers[parsed.tier]
             if (selectedTiers) {
                 selectedProvider = parsed.tier
-                if (detailed) selectedProviderOrigin = origin(config.path, "autocode", "tier")
+                if (detailed && !synthetic) selectedProviderOrigin = origin(config.path, "autocode", "tier")
                 tiers = { ...tiers, ...selectedTiers }
                 record(["selectedProvider"], "set", origin(config.path, "autocode", "tier"))
                 if (detailed) traceSelectedTiers(parsed.tier, selectedTiers, providerOrigins, origin(config.path, "autocode", "tier"), record)
@@ -681,10 +760,6 @@ async function resolveAutocodeConfig(
                 record(["sandbox", key], "set", origin(config.path, "autocode", "sandbox", ...path))
             }
         }
-        if (parsed.skills) {
-            skills = { ...(skills ?? {}), ...parsed.skills }
-            record(["skills", "freeze"], "set", origin(config.path, "autocode", "skills", "freeze"))
-        }
         if (parsed.memory) {
             memory = { ...memory, ...parsed.memory }
             record(["memory", "directory"], "set", origin(config.path, "autocode", "memory", "directory"))
@@ -696,52 +771,9 @@ async function resolveAutocodeConfig(
         if (detailed && group.editable) captureSelectableProviders(group.editable.path)
     }
 
-    // Idempotent skill seeding: ONLY creates the `autocode.skills` key when ALL of the
-    // following are true:
-    //   - global config file already existed before this load
-    //   - parsed root is a record
-    //   - `autocode` section is itself a record (never an array / primitive)
-    //   - `skills` key is entirely absent from `autocode`
-    // Any other section (tiers, sandbox, ...) is NEVER touched.
-    // If `skills` already exists with any value (including null / arrays / scalars),
-    // it is left alone. If `autocode` is not a record, seeding is skipped entirely
-    // so the user's custom configuration can never be replaced.
-    synthetic = false
-    if (detailed && globalExisted && !failure) {
-        const globalCandidate = candidates[0]
-        if (globalCandidate?.state === "valid" && isRecord(globalCandidate.document)
-            && isRecord(globalCandidate.document.autocode) && !("skills" in globalCandidate.document.autocode)) {
-            const seeded = collectSkills(DEFAULT_SKILLS, true)
-            if (seeded) {
-                skills = { ...(skills ?? {}), ...seeded }
-                record(["skills", "freeze"], "set", undefined, origin(globalConfigPath, "autocode", "skills"))
-            }
-        }
-    } else if (!detailed && globalExisted && !failure) {
-        try {
-            const raw = fs.readFileSync(globalConfigPath, "utf-8")
-            const parsed = JSON.parse(stripJsoncComments(raw)) as { autocode?: Record<string, unknown> }
-            const ac = parsed.autocode
-            if (isRecord(parsed) && isRecord(ac) && !("skills" in ac)) {
-                const defaultSkills = DEFAULT_SKILLS
-                const editor = createJsoncDocumentEditor(raw)
-                editor.apply({ kind: "create", path: ["autocode", "skills"], value: defaultSkills, index: null })
-                const updated = editor.toString()
-                fs.writeFileSync(globalConfigPath, updated)
-                const seeded = collectSkills(defaultSkills)
-                if (seeded) {
-                    skills = { ...(skills ?? {}), ...seeded }
-                    record(["skills", "freeze"], "set", origin(globalConfigPath, "autocode", "skills", "freeze"))
-                }
-            }
-        } catch (err) {
-            console.error(`autocode: failed to seed default skills: ${(err as Error).message}`)
-        }
-    }
-
     return {
         ...(failure ? { failure } : {
-            config: { tiers, externalDirectories, externalDirectoryPermissions, sandbox, skills, memory, session, credentials },
+            config: { tiers, externalDirectories, externalDirectoryPermissions, sandbox, memory, session, credentials },
             ...(detailed ? { tierResolution: { selectedProvider, selectedProviderOrigin, providerTiers } } : {}),
         }),
         candidates,

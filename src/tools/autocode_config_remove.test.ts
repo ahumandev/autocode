@@ -70,6 +70,19 @@ describe("config remove", () => {
     expect(parsed.arr).toEqual([1, 3]);
   });
 
+  it("does not return sibling credential values after removal", async () => {
+    const secret = "remove-credential-canary";
+    const file = await tmpFile(dir, "credential.json", JSON.stringify({
+      autocode: { credentials: { text: { db: { PROFILE: { connection: "db", username: "user", password: secret } } } } },
+    }));
+    const result = await configRemoveFlow(createLocalConfigAdapter(), {
+      file_path: file,
+      key_path: ["autocode", "credentials", "text", "db", "PROFILE", "username"],
+    });
+    expect(result).not.toContain(secret);
+    expect(JSON.parse(result).parent_now).toBeNull();
+  });
+
   it("root refusal", async () => {
     const res = await configRemoveFlow(createLocalConfigAdapter(), {
       file_path: base,

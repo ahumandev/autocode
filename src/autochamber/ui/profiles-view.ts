@@ -1,5 +1,7 @@
 import { issueText, PROFILE_FIELDS } from "./transport.js"
 import { DEFAULT_SSH_PORT } from "../../utils/ssh_defaults.js"
+import { detectDbAdapter, normalizeConnectionString } from "../../utils/db-connection.js"
+import { MAX_CREDENTIAL_ENVELOPE_BYTES, MAX_CREDENTIAL_FIELD_BYTES } from "../../credentials/types.js"
 import { profileDraftFields } from "./drafts.js"
 import { createToast } from "./toast.js"
 import * as guestActions from "./guest-actions.js"
@@ -23,8 +25,9 @@ const FIELD_LABELS: Record<FieldName, string> = {
     authorization: "Authorization", username: "Username", password: "Password", host: "Host",
     port: "Port", keyfile: "Keyfile", agent: "Agent", keypass: "Key passphrase", connection: "Connection",
 }
-const PRIVATE_FIELDS: readonly FieldName[] = ["authorization", "password", "keypass"]
+const PRIVATE_FIELDS: readonly FieldName[] = ["authorization", "password", "keypass", "connection"]
 const PRIVATE_INPUT_SELECTOR = 'input[data-autochamber-private], input[type="password"]'
+let profileHelpSequence = 0
 
 export function hasPrivateProfileInputs(root: HTMLElement): boolean {
     return Array.from(root.querySelectorAll<HTMLInputElement>(PRIVATE_INPUT_SELECTOR)).some((input): boolean => input.value.length > 0)
@@ -87,7 +90,7 @@ function availableProviders(snapshot: ProfilesSnapshot): readonly ResolvedProvid
         const entries = catalogEntries(snapshot)
         return entries
             .filter(validCatalogEntry)
-            .filter((entry): boolean => entry.writable === true && entry.supported === true && entry.provider !== "linux"
+            .filter((entry): boolean => entry.writable === true && entry.supported === true
                 && entries.filter((candidate): boolean => catalogEntry(candidate) && candidate.provider === entry.provider).length === 1)
             .map((entry): ResolvedProvider => entry.provider)
     }
@@ -112,10 +115,59 @@ function presence(row: ProfileSummary | undefined, field: FieldName): boolean {
 }
 
 function profileValue(row: ProfileSummary | undefined, field: FieldName): string | undefined {
-    if (row?.kind === "db" && (field === "connection" || field === "username")) return row.values?.[field]
+    if (row?.kind === "db" && field === "username") return row.values?.[field]
     if (row?.kind === "ssh" && (field === "host" || field === "username" || field === "port"
         || field === "keyfile" || field === "agent")) return row.values?.[field]
     return undefined
+}
+
+function renderProfileField(field: FieldName, row: ProfileSummary | undefined): {
+    group: HTMLFieldSetElement; action: HTMLSelectElement; input: HTMLInputElement
+} {
+    const group = element("fieldset", undefined, "credentials-field-group")
+    group.append(element("legend", FIELD_LABELS[field]))
+    const fieldRow = element("div", undefined, "credentials-field-row")
+    const fieldName = element("div", undefined, "credentials-field-name")
+    fieldName.append(element("span", FIELD_LABELS[field]))
+    if (row !== undefined) fieldName.append(element("span", presence(row, field) ? "Configured; unchanged unless set or cleared" : "Not configured", "metadata"))
+    const action = element("select")
+    action.setAttribute("aria-label", `Action for ${FIELD_LABELS[field]}`)
+    for (const [value, label] of row === undefined
+        ? [["omit", "Omit"], ["set", "Set"]]
+        : [["keep", "Keep unchanged"], ["set", "Set new value"], ["clear", "Clear stored value"]]) {
+        const option = element("option", label)
+        option.value = value
+        action.append(option)
+    }
+    const input = element("input")
+    input.setAttribute("aria-label", `New ${FIELD_LABELS[field]}`)
+    const isPrivate = PRIVATE_FIELDS.includes(field)
+    const storedValue = profileValue(row, field)
+    input.type = field === "port" ? "number" : isPrivate ? "password" : "text"
+    if (storedValue !== undefined) input.value = storedValue
+    if (isPrivate && storedValue === undefined && presence(row, field)) input.placeholder = "•••••••• (configured; unchanged)"
+    if (field === "port") {
+        input.min = "1"
+        input.max = "65535"
+        input.step = "1"
+        if (!presence(row, field)) input.placeholder = String(DEFAULT_SSH_PORT)
+    }
+    if (isPrivate) input.dataset.autochamberPrivate = field
+    input.autocomplete = "new-password"
+    input.disabled = row !== undefined
+    if (row === undefined) input.addEventListener("input", (): void => {
+        action.value = input.value ? "set" : "omit"
+    })
+    action.addEventListener("change", (): void => {
+        if (action.value === "keep") input.value = storedValue ?? ""
+        else if (action.value !== "set") input.value = ""
+        input.disabled = row !== undefined && action.value !== "set"
+        if (isPrivate) input.placeholder = action.value === "set" ? (input.type === "password" ? "New value" : "New value (visible)")
+            : storedValue === undefined && presence(row, field) ? "•••••••• (configured; unchanged)" : ""
+    })
+    fieldRow.append(fieldName, input, action)
+    group.append(fieldRow)
+    return { group, action, input }
 }
 
 function validPresence(kind: ProfileKind, present: Readonly<Partial<Record<FieldName, boolean>>>): boolean {
@@ -130,7 +182,7 @@ function validPresence(kind: ProfileKind, present: Readonly<Partial<Record<Field
 export function mountProfiles(
     root: HTMLElement, transport?: AutoChamberTransport, drafts?: ProfileDrafts, scopeId?: string, statusRoot?: HTMLElement,
     canNotify?: () => boolean, actionsRoot?: HTMLElement, onCatalog?: (snapshot: ProfilesSnapshot | undefined) => void,
-): (() => void) & { setReadOnly(readOnly: boolean): void; refresh(): Promise<ProfileRefreshResult>; settled(): Promise<ProfileRefreshResult> } {
+): (() => void) & { setReadOnly(readOnly: boolean): void; refresh(): Promise<ProfileRefreshResult>; settled(): Promise<ProfileRefreshResult>; clearRefreshToast(): void } {
     let snapshot: ProfilesSnapshot | undefined
     let pending = false
     let disposed = false
@@ -141,13 +193,13 @@ export function mountProfiles(
     let scrubEditor: (() => void) | undefined
     let captureEditor: (() => ProfileDraft) | undefined
     let disposeEditorAction: (() => void) | undefined
+    let updateEditorAction: ((disabled: boolean) => void) | undefined
     let activeSelection: string | undefined
     let profileKind: ProfileKind = "rest"
     let idInput: HTMLInputElement | undefined
     let kindInput: HTMLSelectElement | undefined
     let suggestions: HTMLDataListElement | undefined
     type WriteControl = HTMLButtonElement | HTMLInputElement | HTMLSelectElement
-    let listControls: WriteControl[] = []
     let editorControls: WriteControl[] = []
     const previousDisabled = new Map<WriteControl, boolean>()
     const toast = createToast()
@@ -155,14 +207,13 @@ export function mountProfiles(
     const status = element("p", "", "status")
     const content = element("div", undefined, "stack")
     const editor = element("div")
-    const createActions = actionsRoot ?? element("div", undefined, "actions")
     status.setAttribute("role", "status")
     status.setAttribute("aria-live", "polite")
     if (statusRoot) {
         statusRoot.replaceChildren(status)
-        panel.append(...(actionsRoot ? [] : [createActions]), content, editor)
+        panel.append(content, editor)
     } else {
-        panel.append(status, ...(actionsRoot ? [] : [createActions]), content, editor)
+        panel.append(status, content, editor)
     }
     root.replaceChildren(panel)
 
@@ -181,7 +232,8 @@ export function mountProfiles(
     function setReadOnly(value: boolean): void {
         if (disposed || readOnly === value) return
         readOnly = value
-        for (const control of [...listControls, ...editorControls]) {
+        updateEditorAction?.(value)
+        for (const control of editorControls) {
             if (readOnly) {
                 previousDisabled.set(control, control.disabled)
                 control.disabled = true
@@ -189,6 +241,10 @@ export function mountProfiles(
                 control.disabled = previousDisabled.get(control) ?? control.disabled
                 previousDisabled.delete(control)
             }
+        }
+        if (!readOnly && activeSelection !== undefined && captureEditor === undefined && idInput) {
+            activeSelection = undefined
+            selectProfile(profileKind, idInput.value)
         }
     }
 
@@ -207,6 +263,7 @@ export function mountProfiles(
                 scrubEditor = undefined
                 disposeEditorAction?.()
                 disposeEditorAction = undefined
+                updateEditorAction = undefined
                 clearControls(editorControls)
                 editorControls = []
                 editor.replaceChildren()
@@ -214,15 +271,14 @@ export function mountProfiles(
         }
     }
 
-    function setStatus(text: string): void {
+    function setStatus(text: string, invalid: boolean = false): void {
         status.textContent = text
+        status.className = invalid ? "status danger" : "status"
     }
 
     function render(): void {
-        clearControls(listControls)
-        listControls = []
         content.replaceChildren()
-        createActions.replaceChildren()
+        actionsRoot?.replaceChildren()
         idInput = undefined
         kindInput = undefined
         suggestions = undefined
@@ -230,39 +286,29 @@ export function mountProfiles(
         const available = snapshot ? availableProviders(snapshot) : []
         const canCreate = snapshot !== undefined && knownProvider(destination)
             && available.includes(destination) && snapshot.policy !== undefined
-        for (const kind of KINDS) {
-            const create = button(`Create ${KIND_LABELS[kind]} profile`, (): void => {
-                if (pending || readOnly || snapshot?.writable !== true || !canCreate) return
-                if (!idInput) return
-                closeEditor()
-                setProfileKind(kind)
-                idInput.value = ""
-                setStatus(`Enter a ${KIND_LABELS[kind]} profile ID to create or select a profile.`)
-                idInput.focus()
-            })
-            create.disabled = pending || snapshot?.writable !== true || !canCreate
-            trackControl(create, listControls)
-            createActions.append(create)
-        }
         if (transport === undefined) {
             content.append(element("p", "Profiles are disconnected or credential policy is unsaved; creation is unavailable.", "notice"))
             return
         }
         if (snapshot === undefined) return
         const current = snapshot
-        content.append(element("p", "Provider policy is global-only. With auto, reads may fall back from native storage to plaintext when native reads report missing, incomplete, or unavailable; locked or denied access does not fall back. Explicit policies do not fall back.", "notice"))
-        content.append(element("p", "Writes never fall back. Windows Credential Manager writes require Windows and the expected SID; Linux Secret Service is read-only and unvalidated. Plaintext is stored unencrypted on disk.", "notice"))
-        content.append(element("p", `Policy: ${providerText(current.policy, true)}`, "metadata"))
+        content.append(element("p", "Profile config is global only, at autocode.credentials.<provider>.<kind>.<profile>.<field> in global autocode.jsonc.", "metadata"))
+        content.append(element("p", "Text stores all fields unencrypted in config. Windows stores username and password in a Generic Credential; other fields are unencrypted in config. Linux uses Secret Service for supported fields and config for remaining fields.", "notice"))
+        content.append(element("p", "Linux stores complete profiles in Secret Service. Text writes use global config; legacy profiles cannot be edited here. Windows writes update native credentials and config separately; changes are not atomic.", "notice"))
+        if (current.policy !== "windows") content.append(element("p", `Policy: ${providerText(current.policy, true)}`, "metadata"))
         addIssues(content, current.issues)
         if (current.writable !== true) content.append(element("p", issueText({ code: "writer-unavailable" }), "notice"))
         const statusProvider = current.policy === "auto" ? current.createDestination : current.policy
         const entries = catalogEntries(current).filter((entry): boolean => catalogEntry(entry) && entry.provider === statusProvider)
         const entry = entries.length === 1 && validCatalogEntry(entries[0]) ? entries[0] : undefined
         const providerStatus = entry === undefined ? "status unknown" : entry.supported === false ? "unsupported on this host"
-            : entry.provider === "linux" ? "read-only" : entry.writable ? "available for writing" : "unavailable for writing"
-        content.append(element("p", knownProvider(statusProvider)
-            ? `${providerText(statusProvider, false)}: ${providerStatus}`
-            : "Create destination unavailable or unknown.", "metadata"))
+            : entry.provider === "linux" && !entry.writable ? "read-only" : entry.writable ? "available for writing" : "unavailable for writing"
+        if (statusProvider !== "windows" || providerStatus !== "available for writing") {
+            content.append(element("p", knownProvider(statusProvider)
+                ? `${providerText(statusProvider, false)}: ${providerStatus}`
+                : "Create destination unavailable or unknown.",
+            statusProvider === "windows" && entry !== undefined ? "notice" : "metadata"))
+        }
         if (entry) addIssues(content, entry.issues)
         if (!canCreate) content.append(element("p", "No service-selected credential destination is available for creation.", "notice"))
         const selector = element("div", undefined, "actions")
@@ -287,7 +333,7 @@ export function mountProfiles(
         kindControl.addEventListener("change", (): void => {
             const kind = KINDS.find((item): boolean => item === kindControl.value)
             if (!kind) return
-            closeEditor()
+            closeEditor(readOnly)
             setProfileKind(kind)
             input.value = ""
             setStatus("")
@@ -306,11 +352,24 @@ export function mountProfiles(
         if (kindInput) kindInput.value = kind
         if (!suggestions) return
         suggestions.replaceChildren()
+        const seen = new Set<string>()
         for (const row of snapshot?.profiles ?? []) {
             if (row.kind !== kind) continue
+            const id = normalizedId(kind, row.id)
+            if (id === undefined || seen.has(id)) continue
+            seen.add(id)
             const option = element("option")
-            option.value = row.id
+            option.value = id
             suggestions.append(option)
+        }
+    }
+
+    function withoutDeleted(current: ProfilesSnapshot, deleted: ProfileDelete): ProfilesSnapshot {
+        return {
+            ...current,
+            profiles: current.profiles.filter((row): boolean => row.kind !== deleted.kind
+                || normalizedId(row.kind, row.id) !== normalizedId(deleted.kind, deleted.id)
+                || rowProvider(current, row) !== deleted.provider || rowRevision(current, row) !== deleted.revision),
         }
     }
 
@@ -319,9 +378,9 @@ export function mountProfiles(
         const id = normalizedId(kind, value)
         const selection = id === undefined ? undefined : `${kind}/${id}`
         if (selection !== undefined && selection === activeSelection) return
-        closeEditor()
+        closeEditor(readOnly)
         if (id === undefined) {
-            setStatus(value.trim() ? "Enter a valid profile ID." : "")
+            setStatus(value.trim() ? "Enter a valid profile ID." : "", Boolean(value.trim()))
             return
         }
         const row = snapshot.profiles.find((item): boolean => item.kind === kind && item.id === id)
@@ -349,11 +408,11 @@ export function mountProfiles(
         openEditor(kind, row, undefined, id)
     }
 
-    async function load(): Promise<ProfileRefreshResult> {
+    async function load(preserveSnapshot: boolean = false): Promise<ProfileRefreshResult> {
         if (disposed || pending || transport === undefined) return "unavailable"
         toast.clear()
         closeEditor(true)
-        snapshot = undefined
+        if (!preserveSnapshot) snapshot = undefined
         pending = true
         const token = ++generation
         setStatus("Refreshing profiles.")
@@ -363,17 +422,19 @@ export function mountProfiles(
             if (disposed || token !== generation) return "stale"
             if (result.ok) {
                 snapshot = result.value
-                try { onCatalog?.(result.value) } catch {}
+                try { onCatalog?.(snapshot) } catch {}
                 setStatus("")
                 try { if (canNotify?.() !== false) toast.show("Profiles refreshed") } catch {}
                 return "success"
             } else {
+                if (preserveSnapshot && snapshot !== undefined) snapshot = { ...snapshot, writable: false }
                 try { onCatalog?.(undefined) } catch {}
-                setStatus(issueText(result.issue))
+                setStatus(issueText(result.issue), result.issue.code === "invalid")
                 return "failed"
             }
         } catch {
             if (!disposed && token === generation) {
+                if (preserveSnapshot && snapshot !== undefined) snapshot = { ...snapshot, writable: false }
                 try { onCatalog?.(undefined) } catch {}
                 setStatus(issueText({ code: "failed" }))
             }
@@ -403,10 +464,10 @@ export function mountProfiles(
         }
     }
 
-    function refresh(): Promise<ProfileRefreshResult> {
-        if (readPromise) return readPromise
+    function refresh(preserveSnapshot: boolean = false): Promise<ProfileRefreshResult> {
+        if (readPromise && !preserveSnapshot) return readPromise
         if (disposed || pending || transport === undefined) return Promise.resolve("unavailable")
-        const operation = load()
+        const operation = load(preserveSnapshot)
         readPromise = operation
         void operation.then((result): void => {
             lastRead = result
@@ -427,6 +488,7 @@ export function mountProfiles(
             || snapshot.writable !== true || (row !== undefined && row.writable !== true)) return
         closeEditor()
         const current = snapshot
+        const editorGeneration = generation
         const selected = row?.id ?? normalizedId(kind, selectedId ?? "")
         if (!selected || !idInput) return
         const id: string = selected
@@ -446,58 +508,39 @@ export function mountProfiles(
         fieldset.append(element("legend", `${row === undefined ? "Create" : "Update"} ${KIND_LABELS[kind]} profile`))
         fieldset.append(element("p", `Profile ID: ${id}`))
         fieldset.append(element("p", `${row === undefined ? "Create destination" : "Credential provider"}: ${providerText(fixedProvider, false)}`))
-        fieldset.append(element("p", KIND_HELP[kind], "notice"))
-        fieldset.append(element("p", kind === "ssh"
-            ? "Stored non-secret values are displayed. Password and key passphrase values are masked and never displayed."
-            : kind === "db" ? "Stored connection and username are displayed. Password values are masked and never displayed."
-                : "Stored private values are never displayed; new password values are masked.", "notice"))
+        if (kind !== "db") {
+            fieldset.append(element("p", KIND_HELP[kind], "notice"))
+            fieldset.append(element("p", kind === "ssh"
+                ? "Stored non-secret values are displayed. Password and key passphrase values are masked and never displayed."
+                : "Stored private values are never displayed; new authorization and password values are masked.", "notice"))
+        }
         fieldset.append(element("p", "IDs use ASCII letters, digits, and underscores and normalize to uppercase.", "metadata"))
         const controls: Partial<Record<FieldName, FieldControls>> = {}
+        const errors: Partial<Record<FieldName, HTMLElement>> = {}
         const grid = element("div", undefined, "credentials-field-list")
         for (const field of PROFILE_FIELDS[kind]) {
-            const group = element("fieldset", undefined, "credentials-field-group")
-            group.append(element("legend", FIELD_LABELS[field]))
-            const fieldRow = element("div", undefined, "credentials-field-row")
-            const fieldName = element("div", undefined, "credentials-field-name")
-            fieldName.append(element("span", FIELD_LABELS[field]))
-            if (row !== undefined) fieldName.append(element("span", presence(row, field) ? "Configured; unchanged unless set or cleared" : "Not configured", "metadata"))
-            const action = element("select")
-            action.setAttribute("aria-label", `Action for ${FIELD_LABELS[field]}`)
-            for (const [value, label] of row === undefined
-                ? [["omit", "Omit"], ["set", "Set"]]
-                : [["keep", "Keep unchanged"], ["set", "Set new value"], ["clear", "Clear stored value"]]) {
-                const option = element("option", label)
-                option.value = value
-                action.append(option)
+            const { group, action, input } = renderProfileField(field, row)
+            if (kind === "db") {
+                const error = element("p", "", "notice danger")
+                error.id = `autochamber-profile-error-${++profileHelpSequence}`
+                errors[field] = error
+                const helpText = field === "connection" ? KIND_HELP.db : field === "password"
+                    ? "Stored username is displayed. Connection and password values are masked and never displayed." : undefined
+                if (helpText !== undefined) {
+                    group.className += " rule-resource-help"
+                    const help = element("span", helpText)
+                    help.id = `autochamber-profile-help-${++profileHelpSequence}`
+                    help.setAttribute("role", "tooltip")
+                    input.setAttribute("aria-describedby", `${help.id} ${error.id}`)
+                    input.addEventListener("keydown", (event: KeyboardEvent): void => {
+                        if (event.key === "Escape") help.hidden = true
+                    })
+                    input.addEventListener("focus", (): void => { help.hidden = false })
+                    group.addEventListener("mouseenter", (): void => { help.hidden = false })
+                    group.append(help)
+                } else input.setAttribute("aria-describedby", error.id)
+                group.append(error)
             }
-            const input = element("input")
-            input.setAttribute("aria-label", `New ${FIELD_LABELS[field]}`)
-            const isPrivate = PRIVATE_FIELDS.includes(field)
-            const storedValue = profileValue(row, field)
-            input.type = field === "port" ? "number" : field === "password" || field === "keypass" ? "password" : "text"
-            if (storedValue !== undefined) input.value = storedValue
-            if (isPrivate && storedValue === undefined && presence(row, field)) input.placeholder = "•••••••• (configured; unchanged)"
-            if (field === "port") {
-                input.min = "1"
-                input.max = "65535"
-                input.step = "1"
-                if (!presence(row, field)) input.placeholder = String(DEFAULT_SSH_PORT)
-            }
-            if (isPrivate) input.dataset.autochamberPrivate = field
-            input.autocomplete = "new-password"
-            input.disabled = row !== undefined
-            if (row === undefined) input.addEventListener("input", (): void => {
-                action.value = input.value ? "set" : "omit"
-            })
-            action.addEventListener("change", (): void => {
-                if (action.value === "keep") input.value = storedValue ?? ""
-                else if (action.value !== "set") input.value = ""
-                input.disabled = row !== undefined && action.value !== "set"
-                if (isPrivate) input.placeholder = action.value === "set" ? (input.type === "password" ? "New value" : "New value (visible)")
-                    : storedValue === undefined && presence(row, field) ? "•••••••• (configured; unchanged)" : ""
-            })
-            fieldRow.append(fieldName, input, action)
-            group.append(fieldRow)
             grid.append(group)
             controls[field] = { action, input }
         }
@@ -525,7 +568,7 @@ export function mountProfiles(
             prompt.hidden = true
             prompt.append(element("p", `Delete ${KIND_LABELS[kind]} profile ${id}?`))
             const confirmDelete = button("Confirm delete", (): void => {
-                if (pending || disposed || readOnly || snapshot !== current || revision === undefined
+                if (pending || disposed || readOnly || generation !== editorGeneration || snapshot !== current || revision === undefined
                     || normalizedId(kind, idInput?.value ?? "") !== id || kindInput?.value !== kind) return
                 closeEditor()
                 void remove({ kind, id, provider: fixedProvider, revision, confirmed: true })
@@ -543,9 +586,11 @@ export function mountProfiles(
         const cancel = guestActions.mountGuestAction(formActions, {
             label: "Cancel",
             variant: "outline",
-            onPress: (): void => closeEditor(),
+            disabled: readOnly,
+            onPress: (): void => { if (!readOnly) closeEditor() },
         })
         disposeEditorAction = (): void => cancel.dispose()
+        updateEditorAction = (disabled: boolean): void => cancel.update({ disabled })
         fieldset.append(formActions)
         form.append(fieldset)
         editor.append(form)
@@ -590,7 +635,7 @@ export function mountProfiles(
         trackControl(submit, editorControls)
         function submitProfile(event: Event): void {
             event.preventDefault()
-            if (readOnly) return
+            if (readOnly || pending || disposed || snapshot !== current) return
             const target = fixedProvider
             const needsConsent = target === "text"
                 || (current.providers === undefined && current.plaintextDisposition === "required")
@@ -599,6 +644,8 @@ export function mountProfiles(
             const present: Partial<Record<FieldName, boolean>> = {}
             let changed = false
             let invalidValue = false
+            const dbFields: Record<string, string> = {}
+            const dbErrors: Partial<Record<FieldName, string>> = {}
             for (const field of PROFILE_FIELDS[kind]) {
                 const control = controls[field]
                 if (control === undefined) continue
@@ -610,6 +657,13 @@ export function mountProfiles(
                     present[field] = true
                     changed = true
                     if (value.trim() === "") invalidValue = true
+                    if (kind === "db" && row === undefined) {
+                        dbFields[field] = value
+                        if (!value.trim()) dbErrors[field] = "Enter a nonblank value or omit this field."
+                        else if (new TextEncoder().encode(value).length > MAX_CREDENTIAL_FIELD_BYTES) {
+                            dbErrors[field] = `Value exceeds ${MAX_CREDENTIAL_FIELD_BYTES} bytes.`
+                        }
+                    }
                     if (field === "port" && (!/^[0-9]+$/.test(value)
                         || Number(value) < 1 || Number(value) > 65535)) invalidValue = true
                 } else if (operation === "clear") {
@@ -620,17 +674,47 @@ export function mountProfiles(
                     fields[field] = { op: "keep" }
                 }
             }
-            scrubEditor?.()
-            if (pending || disposed || snapshot !== current) return
+            if (kind === "db" && row === undefined) {
+                if (dbFields.connection === undefined) dbErrors.connection = "Connection is required."
+                else if (!dbErrors.connection) {
+                    try {
+                        detectDbAdapter(normalizeConnectionString(dbFields.connection.trim()))
+                    } catch {
+                        dbErrors.connection = "Use a PostgreSQL, MySQL, MariaDB, or SQLite connection format."
+                    }
+                }
+                if (new TextEncoder().encode(JSON.stringify({ version: 1, kind, fields: dbFields })).length > MAX_CREDENTIAL_ENVELOPE_BYTES) {
+                    for (const field of PROFILE_FIELDS.db) {
+                        if (dbFields[field] !== undefined && !dbErrors[field]) dbErrors[field] = "Combined profile exceeds the storage size limit."
+                    }
+                }
+                for (const field of PROFILE_FIELDS.db) {
+                    const control = controls[field]
+                    const error = errors[field]
+                    if (!control || !error) continue
+                    error.textContent = dbErrors[field] ?? ""
+                    control.input.setAttribute("aria-invalid", dbErrors[field] ? "true" : "false")
+                }
+                if (Object.keys(dbErrors).length > 0) {
+                    setStatus("Correct the indicated profile fields.", true)
+                    return
+                }
+                if (needsConsent && !consented) {
+                    setStatus("Plaintext consent is required.", true)
+                    return
+                }
+            } else scrubEditor?.()
             const idPattern = kind === "ssh" ? /^[A-Za-z0-9_-]+$/ : /^[A-Za-z0-9_]+$/
             if (!knownProvider(target) || !available.includes(target) || !idPattern.test(id)
                 || !idInput || normalizedId(kind, idInput.value) !== id || kindInput?.value !== kind
                 || !changed || invalidValue || !validPresence(kind, present)) {
-                setStatus("Check profile ID, field changes, and required fields; entered values were cleared.")
+                setStatus(kind === "db" && row === undefined
+                    ? "Check profile ID, field changes, and required fields."
+                    : "Check profile ID, field changes, and required fields; entered values were cleared.", true)
                 return
             }
             if (needsConsent && !consented) {
-                setStatus("Plaintext consent is required; entered values were cleared.")
+                setStatus("Plaintext consent is required; entered values were cleared.", true)
                 return
             }
             const request: ProfileWrite = {
@@ -639,8 +723,9 @@ export function mountProfiles(
                 provider: target, plaintextConsent: consented, fields,
                 ...(row === undefined ? { expectedPolicy: current.policy } : {}),
             }
-            closeEditor()
-            void write(request)
+            const retainEditor = kind === "db" && row === undefined
+            if (!retainEditor) closeEditor()
+            void write(request, retainEditor ? fieldset : undefined)
         }
         submit.addEventListener("click", submitProfile)
         form.addEventListener("submit", submitProfile)
@@ -651,31 +736,64 @@ export function mountProfiles(
         })
     }
 
-    async function write(request: ProfileWrite): Promise<void> {
+    async function refreshAfterCreateFailure(issue: UiIssue): Promise<void> {
+        pending = false
+        const operation = refresh()
+        const token = generation
+        const result = await operation
+        if (disposed || token !== generation || result === "stale") return
+        const failure = `Profile creation could not be confirmed. ${issueText(issue)}`
+        if (result === "success") {
+            setStatus(`${failure} Profiles refreshed; check the catalog before trying again.`)
+        } else {
+            const detail = result === "failed" ? ` ${status.textContent}` : ""
+            setStatus(`${failure} Profile refresh failed.${detail} Refresh before writing again.`)
+        }
+    }
+
+    async function write(request: ProfileWrite, retainedFieldset?: HTMLFieldSetElement): Promise<void> {
         if (disposed || pending || transport === undefined) return
         pending = true
         const token = ++generation
+        let retained = false
         setStatus("Writing profile.")
-        render()
+        if (retainedFieldset) retainedFieldset.disabled = true
+        else render()
         try {
             const result = await transport.writeProfile(request)
             if (disposed || token !== generation) return
+            if (!result.ok && retainedFieldset && result.issue.code === "invalid") {
+                retained = true
+                retainedFieldset.disabled = false
+                setStatus("Profile request was rejected as invalid. Check the entered fields and try again.", true)
+                return
+            }
+            if (retainedFieldset) closeEditor()
             snapshot = undefined
             if (result.ok) {
                 pending = false
                 await refresh()
                 return
             }
-            setStatus(`${issueText(result.issue)} Refresh before writing again.`)
+            if (request.mode === "create" && result.issue.code !== "invalid") {
+                await refreshAfterCreateFailure(result.issue)
+                return
+            }
+            setStatus(`${issueText(result.issue)} Refresh before writing again.`, result.issue.code === "invalid")
         } catch {
             if (!disposed && token === generation) {
+                if (retainedFieldset) closeEditor()
                 snapshot = undefined
+                if (request.mode === "create") {
+                    await refreshAfterCreateFailure({ code: "failed" })
+                    return
+                }
                 setStatus(`${issueText({ code: "failed" })} Refresh before writing again.`)
             }
         } finally {
             if (!disposed && token === generation) {
                 pending = false
-                render()
+                if (!retained) render()
             }
         }
     }
@@ -689,16 +807,17 @@ export function mountProfiles(
         try {
             const result = await transport.deleteProfile(request)
             if (disposed || token !== generation) return
-            snapshot = undefined
             if (result.ok) {
+                if (snapshot !== undefined) snapshot = withoutDeleted(snapshot, request)
                 pending = false
-                await refresh()
+                await refresh(true)
                 return
             }
-            setStatus(`${issueText(result.issue)} Refresh before writing again.`)
+            if (snapshot !== undefined) snapshot = { ...snapshot, writable: false }
+            setStatus(`${issueText(result.issue)} Refresh before writing again.`, result.issue.code === "invalid")
         } catch {
             if (!disposed && token === generation) {
-                snapshot = undefined
+                if (snapshot !== undefined) snapshot = { ...snapshot, writable: false }
                 setStatus(`${issueText({ code: "failed" })} Refresh before writing again.`)
             }
         } finally {
@@ -720,12 +839,12 @@ export function mountProfiles(
             window.removeEventListener("pagehide", dispose)
             root.replaceChildren()
             statusRoot?.replaceChildren()
-            createActions.replaceChildren()
+            actionsRoot?.replaceChildren()
         }
     }
 
     window.addEventListener("pagehide", dispose)
     render()
     if (transport !== undefined) void refresh()
-    return Object.assign(dispose, { setReadOnly, refresh, settled })
+    return Object.assign(dispose, { setReadOnly, refresh, settled, clearRefreshToast: toast.clear })
 }

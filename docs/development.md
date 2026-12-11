@@ -137,7 +137,7 @@ bun install --frozen-lockfile
 bun run build
 ```
 
-The build preserves the live `dist` entrypoint, bundles [`src/plugin.ts`](../src/plugin.ts), emits `dist/plugin.js` and `dist/plugin.d.ts`, and copies bundled local skills into `dist/skills` with `.bundle-manifest.json`. It also emits `dist/autochamber/` with `package.json`, `panel/`, and `service/`. The installed, locked `@openchamber/sdk` is bundled; no sibling checkout is needed. The build does not install the shim.
+The build preserves the live `dist` entrypoint, bundles [`src/plugin.ts`](../src/plugin.ts), emits `dist/plugin.js` and `dist/plugin.d.ts`, and copies bundled local skills into `dist/skills` with `.bundle-manifest.json`. Plugin and CLI share `dist/plugin.js`; the user-facing executable is `autocode`. It also emits `dist/autochamber/` with `package.json`, `panel/`, and `service/`. The installed, locked `@openchamber/sdk` is bundled; no sibling checkout is needed. The build does not install the shim.
 
 Share the entire `dist/autochamber/` folder as the installable guest, not as a separate project. See the [AutoChamber installation guide](autochamber.md).
 

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os"
 import { basename, join } from "node:path"
 import { createManagedScriptProject, createManagedScriptProjectPaths, isManagedScriptDependencySpec, resolveManagedScriptProjectOwner, satisfiesManagedScriptRange, type ManagedScriptProject, type ManagedScriptProjectCommandResult, type ManagedScriptProjectDependencies, type ManagedScriptProjectFileSystem, type ManagedScriptProjectInstallInput, type ManagedScriptProjectResult, type ManagedScriptProjectSpawn } from "./managed_script_project"
 import { acquireInstallerLock, inspectInstallerLock, type InstallerLockProcessProbe } from "./managed_script_install_lock"
+import { flattenError } from "./tools"
 
 const npmInstallSuccess: ManagedScriptProjectCommandResult = { exitCode: 0, stdout: "installed\n", stderr: "" }
 const npmInstallArgs = ["install", "--ignore-scripts", "--no-audit", "--no-fund"] as const
@@ -852,8 +853,12 @@ describe("managed script project", (): void => {
         }
     })
 
-    test("accepts supported registry specs and rejects unsupported inputs before npm", async (): Promise<void> => {
+    test("accepts supported registry specs and rejects unsupported inputs before npm", withIncrementalFixtureRetry(async (budget: IncrementalWorkBudget): Promise<void> => {
+        budget.check()
         const workspacePath = await createTemporaryRoot("managed-script-dependency-specs-")
+        const paths = createManagedScriptProjectPaths(workspacePath, "job")
+        const fileSystem = createFileSystem()
+        const renameFailures: { oldPath: string, newPath: string, error: NodeJS.ErrnoException }[] = []
         let viewQueries = 0
         let installOperations = 0
         const spawn = mock(async (command: string, args: readonly string[], options?: { cwd?: string }): Promise<ManagedScriptProjectCommandResult> => {
@@ -869,9 +874,37 @@ describe("managed script project", (): void => {
             return npmInstallSuccess
         })
         try {
-            const project = createProject(workspacePath, spawn)
+            const project = createProject(workspacePath, spawn, {
+                fileSystem: {
+                    ...fileSystem,
+                    rename: async (oldPath, newPath): Promise<void> => {
+                        try {
+                            await fileSystem.rename(oldPath, newPath)
+                        }
+                        catch (error) {
+                            renameFailures.push({ oldPath, newPath, error: error as NodeJS.ErrnoException })
+                            throw error
+                        }
+                    },
+                },
+            })
             const accepted = await project.setup({ dependencies: { exact: "1.2.3", ranged: ">=1.0.0 <2.0.0", tagged: "latest" } })
 
+            const attemptsPerGroup = windowsFileReplacementRetryDelaysMs.length + 1
+            const publish = renameFailures.slice(0, attemptsPerGroup)
+            const restore = renameFailures.slice(attemptsPerGroup)
+            const publishFailure = publish.at(-1)
+            const restoreFailure = restore.at(-1)
+            if (process.platform === "win32" && !accepted.ok && accepted.error?.code === "install_incomplete" && !accepted.blocker && !accepted.npm
+                && viewQueries === 1 && installOperations === 0 && spawn.mock.calls.length === 1
+                && publish.length === attemptsPerGroup && restore.length === attemptsPerGroup && publishFailure && restoreFailure
+                && publishFailure.oldPath !== restoreFailure.oldPath
+                && [publish, restore].every((group): boolean => group.every((entry): boolean => entry.newPath === paths.manifestPath && entry.oldPath === group[0]?.oldPath && isIncrementalAtomicSource(entry.oldPath, paths.manifestPath) && entry.error.code === "EPERM"))
+                && accepted.error.message.endsWith(`Original failure: Managed dependency installation failed: ${flattenError(publishFailure.error)} Correct filesystem access and retry autocode_script_install. package.json restore failed: ${flattenError(restoreFailure.error)}`)) {
+                throw new IncrementalManifestDenial("registry spec setup", [publish[0]!, publishFailure, restore[0]!, restoreFailure].map((entry, sequence): IncrementalRenameObservation => ({
+                    sequence, oldPath: entry.oldPath, newPath: entry.newPath, outcome: { ok: false, name: entry.error.name, code: entry.error.code },
+                })))
+            }
             expect(accepted.ok).toBe(true)
             expect(viewQueries).toBe(1)
             expect(installOperations).toBe(1)
@@ -891,7 +924,7 @@ describe("managed script project", (): void => {
         finally {
             await rm(workspacePath, { recursive: true, force: true })
         }
-    }, process.platform === "win32" ? 60_000 : 5_000)
+    }), process.platform === "win32" ? 60_000 : 5_000)
 
     // Measured slow tests are skipped from the fast suite; retained for future opt-in/slow testing.
     test.skip("reports missing, incompatible, filesystem, and package-resolution failures without mutating verify", async (): Promise<void> => {

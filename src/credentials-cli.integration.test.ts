@@ -1106,9 +1106,8 @@ describe.skip("Windows source credentials CLI integration", (): void => {
                 const result = await spawnSource(root, [join(alias, "credentials-cli.ts"), "--help"])
                 expectPrivateOutput(result)
                 expect(result.code === 0 && result.signal === null).toBe(true)
-                expect(result.stdout.startsWith("Usage:\n  autocode-credentials identity\n")
-                    && result.stdout.includes("autocode-credentials set --provider")
-                    && result.stdout.includes("autocode-credentials import-env --provider")).toBe(true)
+                expect(result.stdout.startsWith("Usage:\n  autocode --help\n")
+                    && result.stdout.includes("autocode credentials --help")).toBe(true)
                 expect(result.stderr === "").toBe(true)
             } finally {
                 await safely("junction-cleanup", (): Promise<void> => unlink(alias), "cleanup")

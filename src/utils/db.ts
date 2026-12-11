@@ -359,7 +359,7 @@ export async function defaultDbClientFactory(config: DbConfig): Promise<DbClient
     if (!process.versions.bun) {
         throw new Error("Database tools require OpenCode to run under Bun.")
     }
-    const { SQL } = await import("bun")
+    const { SQL } = Bun
     const sqlClient = createBunSqlClient(config, SQL)
 
     return {

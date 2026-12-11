@@ -440,6 +440,9 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
             if (result.status !== "ok") throw new Error("Expected profile read")
             expect(result.stamp).toBe(stamp)
             expect(JSON.stringify(result)).not.toContain(stamp)
+            const rawRead: WindowsCredentialRequest = { operation: "profile-raw-read", target, authenticationId }
+            expect(await respond(rawRead, { version: 1, status: "ok", payload: "{}" }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok", payload: "{}" })
             for (const value of [undefined, "", "a".repeat(64), "A".repeat(63), `${stamp}\n`]) {
                 await expect(respond(request, { version: 1, status: "ok", payload: "synthetic", stamp: value },
                     { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
@@ -450,6 +453,20 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
             expect(await respond({ operation: "profile-enumerate", kind: "rest", authenticationId },
                 { version: 1, status: "ok", ids: ["SYNTHETIC"] }, { expectedSid: sid }))
                 .toEqual({ version: 1, status: "ok", ids: ["SYNTHETIC"] })
+            expect(await respond({ operation: "profile-pair-enumerate", kind: "rest", authenticationId },
+                { version: 1, status: "ok", ids: ["SPLIT"] }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok", ids: ["SPLIT"] })
+            const pairTarget = "AutoCode/v2/rest/SYNTHETIC"
+            for (const pair of [{ username: "" }, { password: "" }, { username: "", password: "" }]) {
+                const pairRead = await respond({ operation: "profile-pair-read", target: pairTarget, authenticationId },
+                    { version: 1, status: "ok", ...pair, stamp }, { expectedSid: sid })
+                expect(pairRead).toEqual({ version: 1, status: "ok", ...pair })
+                expect(await respond({ operation: "profile-pair-write", target: pairTarget, authenticationId,
+                    expectedStamp: "missing", ...pair }, { version: 1, status: "ok" }, { expectedSid: sid }))
+                    .toEqual({ version: 1, status: "ok" })
+            }
+            await expect(respond({ operation: "profile-pair-read", target: pairTarget, authenticationId },
+                { version: 1, status: "ok", stamp }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
             const write: WindowsCredentialRequest = {
                 operation: "profile-write", target, authenticationId, expectedStamp: stamp, payload: "synthetic",
             }
@@ -464,6 +481,18 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
             const fileRead: WindowsCredentialRequest = {
                 operation: "profile-file-read", path: fileWrite.path, authenticationId,
             }
+            const configRead: WindowsCredentialRequest = {
+                operation: "profile-config-read", path: "C:\\Synthetic\\autocode.jsonc", authenticationId,
+            }
+            const configWrite: WindowsCredentialRequest = {
+                operation: "profile-config-write", path: configRead.path, authenticationId, expectedStamp: stamp, payload: "AP+A",
+            }
+            expect(await respond(configWrite, { version: 1, status: "ok" }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "ok" })
+            expect(await respond(configRead, { version: 1, status: "missing", nativeCode: 2 }, { expectedSid: sid }))
+                .toEqual({ version: 1, status: "missing", nativeCode: 2 })
+            const configResult = await respond(configRead, { version: 1, status: "ok", payload: "AP+A", stamp }, { expectedSid: sid })
+            expect(configResult).toMatchObject({ status: "ok", payload: "AP+A" })
             const fileResult = await respond(fileRead, { version: 1, status: "ok", payload: "AP+A", stamp }, { expectedSid: sid })
             expect(fileResult.status).toBe("ok")
             if (fileResult.status !== "ok") throw new Error("Expected profile file read")
@@ -498,6 +527,7 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
                 clearTimer: (timer: ReturnType<typeof setTimeout>): void => clearTimeout(timer),
             })
             await expect(operation(request)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(rawRead)).rejects.toBeInstanceOf(CredentialError)
             await expect(operation({ operation: "profile-read", target, authenticationId: "invalid" },
                 { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
             await expect(operation({ ...write, expectedStamp: "" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
@@ -505,6 +535,12 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
             await expect(operation(write)).rejects.toBeInstanceOf(CredentialError)
             await expect(operation(fileWrite)).rejects.toBeInstanceOf(CredentialError)
             await expect(operation(fileRead)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(configRead)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation(configWrite)).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ operation: "profile-pair-write", target: pairTarget, authenticationId, expectedStamp: "missing" },
+                { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
+            await expect(operation({ ...configWrite, expectedStamp: "invalid" }, { expectedSid: sid }))
+                .rejects.toBeInstanceOf(CredentialError)
             await expect(operation({ ...fileRead, authenticationId: "bad" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
             await expect(operation({ ...fileWrite, authenticationId: "bad" }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
             await expect(operation({ ...fileWrite, expectedStamp: "a".repeat(64) }, { expectedSid: sid })).rejects.toBeInstanceOf(CredentialError)
@@ -513,30 +549,32 @@ const EXPECTED_ERROR_MESSAGES: Partial<Record<CredentialErrorCode, string>> = {
         })
 
         test("profile file timeout reports unknown outcome without retry", async (): Promise<void> => {
-            const clock = new LifecycleClock()
-            const child = new LifecycleChild()
-            let launches = 0
-            const operation = createWindowsCredentialOperation({
-                spawn: (): ChildProcessWithoutNullStreams => {
-                    launches++
-                    return child as unknown as ChildProcessWithoutNullStreams
-                },
-                now: (): number => clock.time,
-                setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => clock.setTimer(callback, milliseconds),
-                clearTimer: (timer: ReturnType<typeof setTimeout>): void => clock.clearTimer(timer),
-            })
-            let failure: unknown
-            const pending = operation({
-                operation: "profile-file-write", path: "C:\\Synthetic\\credentials\\profiles.json",
-                payload: "AP+A", authenticationId: "0123456789ABCDEF", expectedStamp: "missing",
-            }, { expectedSid: "S-1-5-21-123", timeoutMs: LIFECYCLE_TIMEOUT_MS }).catch((error: unknown): void => { failure = error })
-            clock.advance(LIFECYCLE_TIMEOUT_MS + LIFECYCLE_GRACE_MS)
-            await pending
-            expect(failure).toBeInstanceOf(WindowsCredentialProcessError)
-            expect((failure as WindowsCredentialProcessError).outcomeUnknown).toBe(true)
-            expect((failure as WindowsCredentialProcessError).artifactCleanupUnconfirmed).toBe(true)
-            expect((failure as WindowsCredentialProcessError).cleanupUnconfirmed).toBe(true)
-            expect(launches).toBe(1)
+            for (const kind of ["profile-file-write", "profile-config-write"] as const) {
+                const clock = new LifecycleClock()
+                const child = new LifecycleChild()
+                let launches = 0
+                const operation = createWindowsCredentialOperation({
+                    spawn: (): ChildProcessWithoutNullStreams => {
+                        launches++
+                        return child as unknown as ChildProcessWithoutNullStreams
+                    },
+                    now: (): number => clock.time,
+                    setTimer: (callback: () => void, milliseconds: number): ReturnType<typeof setTimeout> => clock.setTimer(callback, milliseconds),
+                    clearTimer: (timer: ReturnType<typeof setTimeout>): void => clock.clearTimer(timer),
+                })
+                let failure: unknown
+                const pending = operation({
+                    operation: kind, path: kind === "profile-file-write" ? "C:\\Synthetic\\credentials\\profiles.json" : "C:\\Synthetic\\autocode.jsonc",
+                    payload: "AP+A", authenticationId: "0123456789ABCDEF", expectedStamp: "missing",
+                }, { expectedSid: "S-1-5-21-123", timeoutMs: LIFECYCLE_TIMEOUT_MS }).catch((error: unknown): void => { failure = error })
+                clock.advance(LIFECYCLE_TIMEOUT_MS + LIFECYCLE_GRACE_MS)
+                await pending
+                expect(failure).toBeInstanceOf(WindowsCredentialProcessError)
+                expect((failure as WindowsCredentialProcessError).outcomeUnknown).toBe(true)
+                expect((failure as WindowsCredentialProcessError).artifactCleanupUnconfirmed).toBe(true)
+                expect((failure as WindowsCredentialProcessError).cleanupUnconfirmed).toBe(true)
+                expect(launches).toBe(1)
+            }
         })
 
         test("sends synthetic payload and SID through stdin, never argv", async (): Promise<void> => {

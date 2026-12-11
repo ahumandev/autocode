@@ -1,8 +1,13 @@
-import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import type { GuestRequest } from "@openchamber/sdk"
+import { closeSync as realCloseSync, existsSync as realExistsSync, openSync as realOpenSync, readFileSync as realReadFileSync } from "node:fs"
 import { basename, join, resolve } from "node:path"
 import { parse } from "jsonc-parser"
-import type { SettingsSnapshot as ServiceSnapshot } from "./settings"
+import { DEFAULT_CREDENTIAL_PROVIDER, loadAutocodeConfigDetails } from "../config"
+import { runGuardedCredentialsCli, type GuardedCliDependencies } from "../credentials/guarded-cli"
+import { readSettings as readSettingsWithFs, settingsRevision, settingsScopeId, updateSettings as updateSettingsWithFs,
+    type SettingsFileSystem, type SettingsSnapshot as ServiceSnapshot } from "./settings"
+import { createSdkTransport } from "./ui/sdk-transport"
 import type { AutoChamberTransport, ScopeView, SettingWrite } from "./ui/transport"
 
 type MemoryFile = { bytes: Buffer; mode: number; ino: number }
@@ -21,8 +26,7 @@ const commits: string[] = []
 const requests: { scopeId: string; revision: string; patches: unknown[] }[] = []
 let nextDescriptor = 10
 let nextInode = 1
-const previousConfig = process.env.OPENCODE_CONFIG_DIR
-process.env.OPENCODE_CONFIG_DIR = globalRoot
+let previousConfig: string | undefined
 
 function missing(): never {
     throw Object.assign(new Error("Missing synthetic file"), { code: "ENOENT" })
@@ -51,7 +55,7 @@ function stats(file?: MemoryFile): {
     }
 }
 
-mock.module("node:fs", () => ({
+const memoryFs = {
     constants: { O_RDONLY: 0, O_NOFOLLOW: 0, O_NONBLOCK: 0 },
     existsSync: (path: string): boolean => files.has(path),
     lstatSync: (path: string): ReturnType<typeof stats> => {
@@ -90,10 +94,11 @@ mock.module("node:fs", () => ({
         commits.push(destination)
     },
     unlinkSync: (path: string): void => { if (!files.delete(path)) missing() },
-}))
+} as unknown as SettingsFileSystem
 
-const { readSettings, settingsRevision, settingsScopeId, updateSettings } = await import("./settings")
-const { createSdkTransport } = await import("./ui/sdk-transport")
+const readSettings = (context: Parameters<typeof readSettingsWithFs>[0]): Promise<ServiceSnapshot> => readSettingsWithFs(context, memoryFs)
+const updateSettings = (context: Parameters<typeof updateSettingsWithFs>[0], input: unknown): Promise<ServiceSnapshot> =>
+    updateSettingsWithFs(context, input, memoryFs)
 
 function seed(path: string, raw: string): void {
     files.set(path, { bytes: Buffer.from(raw), mode: 0o600, ino: nextInode++ })
@@ -143,23 +148,36 @@ async function change(client: AutoChamberTransport, file: string, edit: SettingW
 
 describe("settings mutations against in-memory config files", () => {
     beforeEach(() => {
+        previousConfig = process.env.OPENCODE_CONFIG_DIR
+        process.env.OPENCODE_CONFIG_DIR = globalRoot
         files.clear()
         descriptors.clear()
         commits.length = 0
         requests.length = 0
-        seed(globalFile, '{\n  // synthetic global comment\n  "autocode": { "skills": {}, "memory": { "directory": "global" } },\n  "credentials": { "provider": "auto" }, "other": true\n}\n')
+        seed(globalFile, '{\n  // synthetic global comment\n  "autocode": { "skills": {}, "memory": { "directory": "global" }, "credentials": { "provider": "auto" } },\n  "other": true\n}\n')
         seed(projectFile, '{\n  // synthetic project comment\n  "autocode": { "memory": { "directory": "project", "unrelated": "keep" } },\n  "other": { "keep": true }\n}\n')
         seed(activeFile, '{ "autocode": { "memory": { "directory": "active" } }, "other": "active" }\n')
     })
 
-    afterAll(() => {
+    afterEach(() => {
         if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
         else process.env.OPENCODE_CONFIG_DIR = previousConfig
-        mock.restore()
+    })
+
+    test("keeps the real filesystem separate from synthetic files", () => {
+        expect(memoryFs.existsSync(globalFile)).toBe(true)
+        expect(memoryFs.existsSync(resolve("package.json"))).toBe(false)
+        expect(realExistsSync(resolve("package.json"))).toBe(true)
+        const descriptor = realOpenSync(resolve("package.json"), "r")
+        try {
+            expect(realReadFileSync(descriptor, "utf8")).toContain('"name"')
+        } finally {
+            realCloseSync(descriptor)
+        }
     })
 
     test("exposes canonical defaults without resolving dynamic sandbox values", async () => {
-        const { DEFAULT_CREDENTIAL_PROVIDER, DEFAULT_SKILLS } = await import("../config")
+        const { DEFAULT_CREDENTIAL_PROVIDER } = await import("../config")
         const { DEFAULT_MEMORY_DIRECTORY } = await import("../utils/memory_directory")
         const { DEFAULT_SANDBOX_CACHE_SUFFIX, DEFAULT_SANDBOX_COPY_EXPIRY_MS, DEFAULT_SANDBOX_SYNC_METHOD,
             defaultSandboxExpiry, sandboxCachePathDefaultHint } = await import("../utils/sandbox_defaults")
@@ -183,12 +201,6 @@ describe("settings mutations against in-memory config files", () => {
         expect(inherited.settings.distroCachePath).toMatchObject({
             state: "inherited", effective: "synthetic-cache", conditionalCachePathDefault: sandboxCachePathDefaultHint(),
         })
-        seed(globalFile, '{ "autocode": {} }')
-        const seeded = await readSettings(context)
-        expect(seeded.defaults?.skillsFreeze).toBe(DEFAULT_SKILLS.freeze)
-        files.delete(globalFile)
-        const missingGlobal = await readSettings(context)
-        expect(missingGlobal.defaults?.skillsFreeze).toBe(DEFAULT_SKILLS.freeze)
     })
 
     test("ignores legacy-only inputs and preserves unknown keys during safe writes", async () => {
@@ -219,7 +231,7 @@ describe("settings mutations against in-memory config files", () => {
         seed(activeFile, JSON.stringify({ autocode: { tier: "missing", model: { cheap: "legacy/active" },
             tiers: { cheap: { model: "direct/active" } } } }))
         const { loadAutocodeConfigDetails } = await import("../config")
-        const details = await loadAutocodeConfigDetails(context)
+        const details = await loadAutocodeConfigDetails(context, memoryFs)
         const service = await readSettings(context)
         expect(details.config?.tiers.cheap).toEqual({ model: "direct/active", variant: "named-variant" })
         expect(details.tierResolution?.selectedProvider).toBe("ready")
@@ -522,25 +534,263 @@ describe("settings mutations against in-memory config files", () => {
         expect(commits).toEqual(tiers.map((): string => projectFile))
     })
 
-    test("edits credentials.provider only in global config", async () => {
+    test("edits autocode.credentials.provider only in global config", async () => {
         const client = transport()
         const projectBefore = raw(projectFile)
         const activeBefore = raw(activeFile)
         const local = await scope(client, projectFile)
         if (!local.revision) throw new Error("Synthetic scope revision missing")
         expect((await client.writeSetting({ scopeId: local.id, revision: local.revision,
-            change: { kind: "scalar", key: "credentialsProvider", op: "set", value: "auto" } })).ok).toBe(false)
+            change: { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" } })).ok).toBe(false)
         await expect(updateSettings(context, { scopeId: local.id, revision: local.revision,
-            patches: [{ op: "set", path: ["credentials", "provider"], value: "auto" }] })).rejects.toMatchObject({ code: "invalid_request" })
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "text" }] })).rejects.toMatchObject({ code: "invalid_request" })
+        await expect(updateSettings(context, { scopeId: local.id, revision: local.revision,
+            patches: [{ op: "remove", path: ["autocode", "credentials", "provider"] }] })).rejects.toMatchObject({ code: "invalid_request" })
         const revision = await change(client, globalFile, { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" })
         expect(requests).toEqual([{ scopeId: settingsScopeId(globalFile), revision,
-            patches: [{ op: "set", path: ["credentials", "provider"], value: "text" }] }])
-        expect(document(globalFile)).toEqual({ autocode: { skills: {}, memory: { directory: "global" } },
-            credentials: { provider: "text" }, other: true })
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "text" }] }])
+        expect(document(globalFile)).toEqual({ autocode: { skills: {}, memory: { directory: "global" },
+            credentials: { provider: "text" } }, other: true })
         expect(raw(globalFile)).toContain("// synthetic global comment")
         expect(raw(projectFile)).toBe(projectBefore)
         expect(raw(activeFile)).toBe(activeBefore)
         expect(commits).toEqual([globalFile])
+    })
+
+    test("projects nested global credential policy and ignores local policy", async () => {
+        seed(globalFile, '{ "autocode": { "credentials": { "provider": "windows" } } }')
+        seed(projectFile, '{ "autocode": { "credentials": { "provider": "linux" } } }')
+        const service = await readSettings(context)
+        const path = ["autocode", "credentials", "provider"]
+        const source = { file: globalFile, path, scopeId: settingsScopeId(globalFile) }
+        expect(service.scopes.find((item): boolean => item.file === globalFile)?.values).toContainEqual({ path, value: "windows" })
+        expect(service.scopes.find((item): boolean => item.file === projectFile)?.values).not.toContainEqual({ path, value: "linux" })
+        expect(service.effective?.values).toContainEqual({ path, value: "windows", source, overridden: [] })
+        const global = await scope(transport(), globalFile)
+        const project = await scope(transport(), projectFile)
+        expect(global.settings.credentialsProvider).toMatchObject({ state: "local", raw: "windows", effective: "windows", sourceOrigin: source })
+        expect(project.settings.credentialsProvider).toMatchObject({ state: "inherited", effective: "windows", sourceOrigin: source })
+        expect(project.settings.credentialsProvider?.raw).toBeUndefined()
+    })
+
+    test("projects legacy global policy when nested credentials are absent", async (): Promise<void> => {
+        seed(globalFile, '{ "credentials": { "provider": "windows" }, "autocode": { "memory": { "directory": "keep" } } }')
+        const path = ["autocode", "credentials", "provider"]
+        const source = { file: globalFile, path: ["credentials", "provider"], scopeId: settingsScopeId(globalFile) }
+        const snapshot = await readSettings(context)
+        expect(snapshot.issue).toBeUndefined()
+        expect(snapshot.scopes.find((item): boolean => item.file === globalFile)?.values).toContainEqual({ path, value: "windows" })
+        expect(snapshot.effective?.values).toContainEqual({ path, value: "windows", source, overridden: [] })
+        expect((await scope(transport(), globalFile)).settings.credentialsProvider).toMatchObject({
+            state: "local", raw: "windows", effective: "windows", sourceOrigin: source,
+        })
+    })
+
+    test("reports invalid nested policy despite valid legacy global policy", async (): Promise<void> => {
+        const secret = "invalid-nested-policy-canary"
+        seed(globalFile, JSON.stringify({ credentials: { provider: "windows" }, autocode: { credentials: { provider: secret } } }))
+        const snapshot = await readSettings(context)
+        expect(snapshot.issue).toEqual({ code: "invalid_config", file: globalFile })
+        const global = snapshot.scopes.find((item): boolean => item.file === globalFile)
+        expect(global?.state).toBe("invalid")
+        expect(global?.revision).toBe(settingsRevision(globalFile, memoryFile(globalFile).bytes))
+        const view = await scope(transport(), globalFile)
+        expect(JSON.stringify(view)).not.toContain(secret)
+        expect(snapshot.effective).toBeNull()
+        expect(snapshot.scopes.find((item): boolean => item.file === globalFile)?.values)
+            .not.toContainEqual({ path: ["autocode", "credentials", "provider"], value: "windows" })
+        expect(JSON.stringify(snapshot)).not.toContain(secret)
+        const details = await loadAutocodeConfigDetails(context, memoryFs)
+        expect(JSON.stringify(details)).not.toContain(secret)
+        await updateSettings(context, { scopeId: global!.id, revision: global!.revision!,
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "linux" }] })
+        expect((await readSettings(context)).effective?.values).toContainEqual(expect.objectContaining({
+            path: ["autocode", "credentials", "provider"], value: "linux",
+        }))
+    })
+
+    test("does not expose provider-specific profile fields in settings projections", async () => {
+        seed(globalFile, JSON.stringify({ autocode: { credentials: {
+            provider: "text",
+            text: { db: { MAIN: { connection: "postgres://user:text-canary@localhost/db" } } },
+            windows: { rest: { API: { authorization: "windows-canary" } } },
+            linux: { ssh: { SERVER: { keypass: "linux-canary" } } },
+        } } }))
+        const result = JSON.stringify(await readSettings(context))
+        for (const secret of ["text-canary", "windows-canary", "linux-canary"]) expect(result).not.toContain(secret)
+    })
+
+    test("creates and removes nested policy while preserving comments and sibling keys", async () => {
+        seed(globalFile, '{\n // root comment\n "autocode": { "memory": { "directory": "keep" }, /* policy comment */ "credentials": {} },\n "other": true\n}\n')
+        const client = transport()
+        await change(client, globalFile, { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" })
+        expect(document(globalFile)).toEqual({ autocode: { memory: { directory: "keep" }, credentials: { provider: "text" } }, other: true })
+        await change(client, globalFile, { kind: "scalar", key: "credentialsProvider", op: "remove" })
+        expect(document(globalFile)).toEqual({ autocode: { memory: { directory: "keep" }, credentials: {} }, other: true })
+        expect(raw(globalFile)).toContain("// root comment")
+        expect(raw(globalFile)).toContain("/* policy comment */")
+        expect(requests.map((request): unknown => request.patches)).toEqual([
+            [{ op: "set", path: ["autocode", "credentials", "provider"], value: "text" }],
+            [{ op: "remove", path: ["autocode", "credentials", "provider"] }],
+        ])
+    })
+
+    test("rejects root credential patches and resets mixed policy without reviving legacy", async () => {
+        const client = transport()
+        const global = await scope(client, globalFile)
+        if (!global.revision) throw new Error("Synthetic scope revision missing")
+        for (const patch of [
+            { op: "set", path: ["credentials", "provider"], value: "text" },
+            { op: "remove", path: ["credentials", "provider"] },
+        ]) {
+            await expect(updateSettings(context, { scopeId: global.id, revision: global.revision, patches: [patch] }))
+                .rejects.toMatchObject({ code: "invalid_request" })
+        }
+        const legacy = '{ "credentials": { "provider": "windows" }, "autocode": { "credentials": { "provider": "text" } } }\n'
+        seed(globalFile, legacy)
+        await updateSettings(context, { scopeId: global.id, revision: settingsRevision(globalFile, memoryFile(globalFile).bytes),
+            patches: [{ op: "remove", path: ["autocode", "credentials", "provider"] }] })
+        expect(document(globalFile)).toEqual({ credentials: { provider: "windows" }, autocode: { credentials: {} } })
+        expect((await readSettings(context)).effective?.values).toContainEqual({
+            path: ["autocode", "credentials", "provider"], value: DEFAULT_CREDENTIAL_PROVIDER, source: null, overridden: [],
+            cause: { file: globalFile, path: ["autocode", "credentials"], scopeId: global.id },
+        })
+        expect(commits).toEqual([globalFile])
+    })
+
+    test.each([false, true])("legacy policy display and CLI set/reset remain canonical (nested=%s)", async (mixed): Promise<void> => {
+        const legacy = DEFAULT_CREDENTIAL_PROVIDER === "windows" ? "linux" : "windows"
+        const nested = mixed ? ', "autocode": { "credentials": { "provider": "linux" }, "memory": { "directory": "keep" } }' : ""
+        seed(globalFile, `{\n // keep comment\n "credentials": { "provider": "${legacy}" }${nested}, "other": true\n}\n`)
+        const client = transport()
+        const path = ["autocode", "credentials", "provider"]
+        const initial = mixed ? "linux" : legacy
+        const sourcePath = mixed ? path : ["credentials", "provider"]
+        const source = { file: globalFile, path: sourcePath, scopeId: settingsScopeId(globalFile) }
+        expect((await scope(client, globalFile)).settings.credentialsProvider).toMatchObject({
+            state: "local", raw: initial, effective: initial, sourceOrigin: source,
+        })
+        expect((await loadAutocodeConfigDetails(context, memoryFs)).config?.credentials.provider).toBe(initial)
+        const output: string[] = []
+        const deps: GuardedCliDependencies = {
+            platform: "linux",
+            write: (text): void => { output.push(text) },
+            review: (text): void => { output.push(text) },
+            prompt: async (): Promise<string> => "yes",
+            createService: (): never => { throw new Error("Unexpected service") },
+            readSettings: (): Promise<ServiceSnapshot> => readSettings(context),
+            updateSettings: (input): Promise<ServiceSnapshot> => updateSettings(context, input),
+        }
+        await runGuardedCredentialsCli(["provider-policy"], deps)
+        expect(JSON.parse(output[0])).toEqual({ raw: initial, effective: initial })
+        await runGuardedCredentialsCli(["provider-policy", "reset"], deps)
+        expect(output.join("")).toContain(`"operation":"reset","policy":"${DEFAULT_CREDENTIAL_PROVIDER}"`)
+        expect(document(globalFile)).toMatchObject({ credentials: { provider: legacy }, autocode: { credentials: {} }, other: true })
+        expect(raw(globalFile)).toContain("// keep comment")
+        const resetPolicy = (await readSettings(context)).effective?.values.find((value): boolean => value.path.join(".") === path.join("."))
+        expect(resetPolicy?.value).toBe(DEFAULT_CREDENTIAL_PROVIDER)
+        expect(resetPolicy?.value).not.toBe(legacy)
+        expect((await loadAutocodeConfigDetails(context, memoryFs)).config?.credentials.provider).toBe(DEFAULT_CREDENTIAL_PROVIDER)
+        expect((await scope(client, globalFile)).settings.credentialsProvider).toMatchObject({ effective: DEFAULT_CREDENTIAL_PROVIDER })
+        output.length = 0
+        await runGuardedCredentialsCli(["provider-policy"], deps)
+        expect(JSON.parse(output[0])).toEqual({ raw: null, effective: DEFAULT_CREDENTIAL_PROVIDER })
+        await runGuardedCredentialsCli(["provider-policy", "set", "linux"], deps)
+        expect(document(globalFile)).toMatchObject({ credentials: { provider: legacy }, autocode: { credentials: { provider: "linux" } } })
+        expect((await scope(client, globalFile)).settings.credentialsProvider).toMatchObject({ state: "local", raw: "linux", effective: "linux" })
+        await change(client, globalFile, { kind: "scalar", key: "credentialsProvider", op: "remove" })
+        expect(document(globalFile)).toMatchObject({ credentials: { provider: legacy }, autocode: { credentials: {} } })
+        expect((await loadAutocodeConfigDetails(context, memoryFs)).config?.credentials.provider).toBe(DEFAULT_CREDENTIAL_PROVIDER)
+    })
+
+    test.each([false, true])("setting policy preserves legacy data and comments (nested=%s)", async (mixed): Promise<void> => {
+        const nested = mixed ? ', "autocode": { "credentials": { "provider": "windows" } }' : ""
+        seed(globalFile, `{\n // keep legacy\n "credentials": { "provider": "windows" }${nested}, "other": true\n}\n`)
+        await change(transport(), globalFile, { kind: "scalar", key: "credentialsProvider", op: "set", value: "linux" })
+        expect(document(globalFile)).toEqual({ credentials: { provider: "windows" }, autocode: { credentials: { provider: "linux" } }, other: true })
+        expect(raw(globalFile)).toContain("// keep legacy")
+        expect((await loadAutocodeConfigDetails(context, memoryFs)).config?.credentials.provider).toBe("linux")
+    })
+
+    test("reset adds canonical credentials beside existing settings", async (): Promise<void> => {
+        seed(globalFile, '{ "credentials": { "provider": "windows" }, "autocode": { "memory": { "directory": "keep" } } }')
+        await change(transport(), globalFile, { kind: "scalar", key: "credentialsProvider", op: "remove" })
+        expect(document(globalFile)).toEqual({ credentials: { provider: "windows" },
+            autocode: { memory: { directory: "keep" }, credentials: {} } })
+        expect((await loadAutocodeConfigDetails(context, memoryFs)).config?.credentials.provider).toBe(DEFAULT_CREDENTIAL_PROVIDER)
+    })
+
+    test("selected policy validation is sanitized across settings and CLI", async (): Promise<void> => {
+        const secret = "policy-secret-canary"
+        seed(globalFile, JSON.stringify({ credentials: { provider: secret }, autocode: { credentials: { provider: "linux" } } }))
+        const selected = await scope(transport(), globalFile)
+        expect(selected.settings.credentialsProvider).toMatchObject({ state: "local", raw: "linux", effective: "linux" })
+        expect(JSON.stringify(selected)).not.toContain(secret)
+        const initial = await readSettings(context)
+        expect(initial.issue).toBeUndefined()
+        expect(initial.scopes.find((item): boolean => item.file === globalFile)?.revision)
+            .toBe(settingsRevision(globalFile, memoryFile(globalFile).bytes))
+        expect(JSON.stringify(initial)).not.toContain(secret)
+        expect(JSON.stringify(await loadAutocodeConfigDetails(context, memoryFs))).not.toContain(secret)
+        seed(globalFile, JSON.stringify({ credentials: { provider: `${secret}-changed` }, autocode: { credentials: { provider: "linux" } } }))
+        await expect(updateSettings(context, { scopeId: selected.id, revision: selected.revision!,
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "text" }] }))
+            .rejects.toMatchObject({ code: "conflict" })
+        seed(globalFile, JSON.stringify({ credentials: { provider: secret }, autocode: { credentials: { provider: "linux" } } }))
+        await change(transport(), globalFile, { kind: "scalar", key: "credentialsProvider", op: "set", value: "text" })
+        expect(document(globalFile)).toMatchObject({ credentials: { provider: secret }, autocode: { credentials: { provider: "text" } } })
+        seed(globalFile, JSON.stringify({ credentials: { provider: "windows" }, autocode: { credentials: { provider: secret } } }))
+        const snapshot = await readSettings(context)
+        expect(snapshot.issue?.code).toBe("invalid_config")
+        expect(snapshot.effective).toBeNull()
+        expect(JSON.stringify(snapshot)).not.toContain(secret)
+        const output: string[] = []
+        const deps: GuardedCliDependencies = {
+            platform: "linux",
+            write: (text): void => { output.push(text) },
+            review: (text): void => { output.push(text) },
+            prompt: async (): Promise<string> => "yes",
+            createService: (): never => { throw new Error("Unexpected service") },
+            readSettings: (): Promise<ServiceSnapshot> => readSettings(context),
+            updateSettings: (input): Promise<ServiceSnapshot> => updateSettings(context, input),
+        }
+        const error = await runGuardedCredentialsCli(["provider-policy"], deps).catch((caught: unknown): unknown => caught)
+        expect(error).toMatchObject({ code: "provider_unavailable" })
+        expect(JSON.stringify(error)).not.toContain(secret)
+        expect(output.join("")).not.toContain(secret)
+    })
+
+    test("rejects duplicate nested credential policy fields without changing the document", async () => {
+        const duplicate = '{ "autocode": { "credentials": { "provider": "text", "provider": "windows" } } }\n'
+        seed(globalFile, duplicate)
+        await expect(updateSettings(context, { scopeId: settingsScopeId(globalFile),
+            revision: settingsRevision(globalFile, memoryFile(globalFile).bytes),
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "linux" }] }))
+            .rejects.toMatchObject({ code: "invalid_config" })
+        expect(raw(globalFile)).toBe(duplicate)
+        expect(commits).toEqual([])
+    })
+
+    test("rejects new auto policy writes while preserving legacy auto during unrelated edits", async () => {
+        const client = transport()
+        const global = await scope(client, globalFile)
+        if (!global.revision) throw new Error("Synthetic scope revision missing")
+        const before = raw(globalFile)
+        expect(global.settings.credentialsProvider).toMatchObject({ raw: "auto", effective: "auto" })
+        expect((await client.writeSetting({ scopeId: global.id, revision: global.revision,
+            change: { kind: "scalar", key: "credentialsProvider", op: "set", value: "auto" } })).ok).toBe(false)
+        await expect(updateSettings(context, { scopeId: global.id, revision: global.revision,
+            patches: [{ op: "set", path: ["autocode", "credentials", "provider"], value: "auto" }] })).rejects.toMatchObject({ code: "invalid_request" })
+        expect(raw(globalFile)).toBe(before)
+        expect(commits).toEqual([])
+        await change(client, globalFile, { kind: "scalar", key: "memoryDirectory", op: "set", value: "updated" })
+        expect(document(globalFile)).toMatchObject({ autocode: { credentials: { provider: "auto" }, memory: { directory: "updated" } } })
+    })
+
+    test.each(["text", "windows", "linux"] as const)("accepts %s as a global credential policy", async (provider) => {
+        const client = transport()
+        await change(client, globalFile, { kind: "scalar", key: "credentialsProvider", op: "set", value: provider })
+        expect(document(globalFile)).toMatchObject({ autocode: { credentials: { provider } } })
     })
 
     test("moves permissions using full indices in the selected config", async () => {

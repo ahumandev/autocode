@@ -54,7 +54,7 @@ export async function expandGlob(
     if (!process.versions.bun) {
         throw new Error("Glob expansion requires OpenCode to run under Bun.")
     }
-    const { Glob } = await import("bun")
+    const { Glob } = Bun
     const glob = new Glob(pattern)
     const relPaths: string[] = []
     for await (const rel of glob.scan({

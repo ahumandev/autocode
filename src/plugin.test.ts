@@ -286,7 +286,7 @@ describe("autocode plugin config", () => {
 			await writeFile(join(directory, name, "INDEX.md"), `# ${name}\n`);
 		}
 		const writeConfig = async (memoryDirectory: string): Promise<void> => {
-			await writeFile(configPath, JSON.stringify({ autocode: { skills: { freeze: true }, memory: { directory: memoryDirectory } } }));
+			await writeFile(configPath, JSON.stringify({ autocode: { skills: {}, memory: { directory: memoryDirectory } } }));
 		};
 		await writeConfig("first-memory");
 
@@ -340,7 +340,7 @@ describe("autocode plugin config", () => {
 		const root = await createTempRoot();
 		const worktree = join(root, "worktree");
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
-		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: { freeze: true }, memory: { directory: "configured-memory" } } }));
+		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: {}, memory: { directory: "configured-memory" } } }));
 		await withEnv({ HOME: root, XDG_CONFIG_HOME: join(root, "xdg"), PATH: process.env.PATH, BUN_INSTALL: process.env.BUN_INSTALL }, async (): Promise<void> => {
 			const input: PluginInputWithSandboxSupportOverride = { ...createInput(worktree), homeOverride: root };
 			const hooks = await autocode.server(input);
@@ -366,7 +366,7 @@ describe("autocode plugin config", () => {
 		const directory = join(worktree, "nested");
 		await mkdir(directory, { recursive: true });
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
-		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: { freeze: true } } }));
+		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: {} } }));
 		await withEnv({ OPENCODE_CONFIG_DIR: join(root, "config"), PATH: process.env.PATH, BUN_INSTALL: process.env.BUN_INSTALL }, async (): Promise<void> => {
 			const input: PluginInputWithSandboxSupportOverride = { ...createInput(worktree), directory, homeOverride: root };
 			if (version === "V2") {
@@ -389,7 +389,7 @@ describe("autocode plugin config", () => {
 		const root = await createTempRoot();
 		const worktree = join(root, "worktree");
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
-		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: { freeze: true } } }));
+		await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: {} } }));
 		await withEnv({ OPENCODE_CONFIG_DIR: join(root, "config"), PATH: process.env.PATH, BUN_INSTALL: process.env.BUN_INSTALL }, async () => {
 			const input: PluginInputWithSandboxSupportOverride = { ...createInput(worktree), homeOverride: root };
 			const hooks = await autocode.server(input);
@@ -1245,7 +1245,7 @@ describe("autocode plugin config", () => {
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
 		await writeFile(
 			join(worktree, ".opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: true } } }),
+			JSON.stringify({ autocode: { skills: {} } }),
 		);
 
 		await withEnv(
@@ -1298,55 +1298,6 @@ describe("autocode plugin config", () => {
 		expect(fetchCalls).toBe(0);
 	});
 
-	test("frozen skills skip startup writes and network while exposing existing generated root", async () => {
-		const root = await createTempRoot();
-		const configHome = join(root, "xdg");
-		const worktree = join(root, "worktree");
-		const generatedRoot = join(root, ".agents", "skills", "autocode");
-		const existingSkill = join(generatedRoot, "existing", "SKILL.md");
-		await mkdir(join(configHome, "opencode"), { recursive: true });
-		await mkdir(join(worktree, ".opencode"), { recursive: true });
-		await mkdir(join(generatedRoot, "existing"), { recursive: true });
-		await writeFile(
-			join(configHome, "opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: false } } }),
-		);
-		await writeFile(
-			join(worktree, ".opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: true } } }),
-		);
-		await writeFile(existingSkill, "pre-existing skill");
-		const originalFetch = globalThis.fetch;
-		let fetchCalls = 0;
-		globalThis.fetch = Object.assign(
-			async (..._args: Parameters<typeof fetch>): Promise<Response> => {
-				fetchCalls += 1;
-				throw new Error("network must not run during frozen startup");
-			},
-			{ preconnect: originalFetch.preconnect.bind(originalFetch) },
-		);
-
-		try {
-			await withEnv({ XDG_CONFIG_HOME: configHome, OPENCODE_CONFIG_DIR: join(configHome, "opencode"), HOME: root, PATH: process.env.PATH, BUN_INSTALL: process.env.BUN_INSTALL }, async () => {
-				const input = { ...createInput(worktree), homeOverride: root };
-				const hooks = (await autocode.server(input)) as unknown as PluginConfigHook;
-				const cfg: PluginConfig = {};
-				await hooks.config?.(cfg);
-
-				expect(await registerGeneratedSkills(input)).toContainEqual(expect.objectContaining({
-					id: "existing",
-					path: existingSkill,
-				}));
-			});
-		} finally {
-			globalThis.fetch = originalFetch;
-		}
-
-		expect(await readdir(generatedRoot)).toEqual(["existing"]);
-		expect(await Bun.file(existingSkill).text()).toBe("pre-existing skill");
-		expect(fetchCalls).toBe(0);
-	});
-
 	test("legacy skill URL has no startup fetch, grant, or generated-file effect", async () => {
 		const root = await createTempRoot();
 		const configHome = join(root, "xdg");
@@ -1357,12 +1308,12 @@ describe("autocode plugin config", () => {
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
 		await writeFile(
 			join(configHome, "opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: false } } }),
+			JSON.stringify({ autocode: { skills: {} } }),
 		);
 		await writeFile(
 			join(worktree, ".opencode", "autocode.jsonc"),
 			JSON.stringify({
-				autocode: { skills: { freeze: true, bash: [legacyUrl] } },
+				autocode: { skills: { bash: [legacyUrl] } },
 			}),
 		);
 		const originalFetch = globalThis.fetch;
@@ -1397,7 +1348,7 @@ describe("autocode plugin config", () => {
 		).toEqual([]);
 	});
 
-	test.each([false, true])("legacy bundled skill lookup retains static grants with freeze=%s", async (freeze: boolean): Promise<void> => {
+	test("legacy bundled skill lookup retains static grants", async (): Promise<void> => {
 		const root = await createTempRoot();
 		const configHome = join(root, "xdg");
 		const worktree = join(root, "worktree");
@@ -1417,11 +1368,11 @@ describe("autocode plugin config", () => {
 		const userMtime = (await stat(userSkill)).mtimeMs;
 		await writeFile(
 			join(configHome, "opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: false } } }),
+			JSON.stringify({ autocode: { skills: {} } }),
 		);
 		await writeFile(
 			join(worktree, ".opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze } } }),
+			JSON.stringify({ autocode: { skills: {} } }),
 		);
 
 		await withEnv({ XDG_CONFIG_HOME: configHome, OPENCODE_CONFIG_DIR: join(configHome, "opencode"), HOME: root, PATH: process.env.PATH, BUN_INSTALL: process.env.BUN_INSTALL }, async () => {
@@ -1480,7 +1431,7 @@ describe("autocode plugin config", () => {
 				if (!skillTool) throw new Error("legacy skill tool unavailable");
 				expect(skillGuard).toHaveBeenCalled();
 				const result = await skillTool.execute({ name: bundledSkill.name }, {
-					sessionID: `bundled-v1-${freeze}`,
+					sessionID: "bundled-v1",
 					messageID: "bundled-v1-message",
 					agent: "execute-code",
 					directory: worktree,
@@ -1524,7 +1475,7 @@ describe("autocode plugin config", () => {
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
 		await writeFile(
 			join(worktree, ".opencode", "autocode.jsonc"),
-			JSON.stringify({ autocode: { skills: { freeze: true }, tiers: { smart: { model: "smart-model" } } } }),
+			JSON.stringify({ autocode: { skills: {}, tiers: { smart: { model: "smart-model" } } } }),
 		);
 		await withEnv({ XDG_CONFIG_HOME: join(root, "xdg"), HOME: root }, async () => {
 			const input: PluginInputWithSandboxSupportOverride = { ...createInput(worktree), homeOverride: root };

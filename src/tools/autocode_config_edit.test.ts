@@ -31,6 +31,20 @@ describe("config edit", () => {
     await rm(dir, { recursive: true, force: true });
   });
 
+  it("sanitizes non-SSH read failures for both content parsing modes", async () => {
+    for (const parseStringContent of [false, true]) {
+      const adapter = createLocalConfigAdapter();
+      adapter.parseStringContent = parseStringContent;
+      adapter.read = async () => { throw new Error("read failed"); };
+      const out = JSON.parse(await configEditFlow(adapter, { file_path: base, current_key: "debug" }));
+      expect(out).toEqual({
+        failedAction: "Write configuration file",
+        error: "Configuration unavailable",
+        instruction: "Ensure the file exists and is readable.",
+      });
+    }
+  });
+
   it("REPLACE", async () => {
     const res = await configEditFlow(createLocalConfigAdapter(), {
       file_path: base,

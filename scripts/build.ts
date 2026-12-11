@@ -30,7 +30,7 @@ const scriptsDirectory = dirname(fileURLToPath(import.meta.url))
 export const repositoryRoot = resolve(scriptsDirectory, "..")
 const distDirectory = join(repositoryRoot, "dist")
 const pluginEntry = join(repositoryRoot, "src", "plugin.ts")
-const credentialsEntry = join(repositoryRoot, "src", "credentials-cli.ts")
+const obsoleteCredentialsBundle = join(distDirectory, "credentials-cli.js")
 const credentialsDirectory = join(repositoryRoot, "src", "credentials")
 const windowsHelperFilename = "windows-credentials.ps1"
 const windowsHelperSource = join(credentialsDirectory, windowsHelperFilename)
@@ -68,12 +68,6 @@ export function createBundleArgs(watch: boolean): string[] {
     // Emit createRequire and leave optional Bun APIs to the tools that use them.
     // External native SSH modules make ssh2 catch their absence and use JavaScript crypto fallback.
     const args = ["build", pluginEntry, "--outdir", distDirectory, "--target", "node", "--format", "esm", "--external", "bun", `--alias=cpu-features:${cpuFeaturesShim}`, "--external", "ssh2", "--external", "sshcrypto.node", "--external", "dbus-next"]
-    if (watch) args.push("--watch")
-    return args
-}
-
-export function createCredentialsBundleArgs(watch: boolean): string[] {
-    const args = ["build", credentialsEntry, "--outdir", distDirectory, "--target", "node", "--format", "esm", "--external", "dbus-next"]
     if (watch) args.push("--watch")
     return args
 }
@@ -174,6 +168,7 @@ export async function buildAutoChamber(): Promise<void> {
         await bundleAutoChamber(join(source, "service", "main.ts"), service, "node")
         await copyFile(join(source, "ui", "index.html"), join(panel, "index.html"))
         await copyFile(join(source, "ui", "styles.css"), join(panel, "styles.css"))
+        await copyFile(join(source, "icon.svg"), join(packageDirectory, "icon.svg"))
         await writeAutoChamberPackageManifest(rootPackagePath, join(source, "manifest.json"), join(packageDirectory, "package.json"))
         await copyFile(windowsHelperSource, join(service, windowsHelperFilename))
         await publishAutoChamber(staging, join(distDirectory, "autochamber"))
@@ -270,9 +265,11 @@ async function runBuild(watchMode: boolean, deps: BuildDependencies, runtimeOnly
         // OpenCode's installed shim points at dist/plugin.js, including during rebuilds.
         // Let each build step replace its outputs instead of removing the live entrypoint.
         throwIfStopped()
+        await deps.rm(obsoleteCredentialsBundle, { force: true })
+        throwIfStopped()
         const preparationArgs = watchMode
             ? [[copySkillSourcesScript]]
-            : [createBundleArgs(false), createCredentialsBundleArgs(false), ...(runtimeOnly ? [] : [createDeclarationArgs(false)]), [copySkillSourcesScript]]
+            : [createBundleArgs(false), ...(runtimeOnly ? [] : [createDeclarationArgs(false)]), [copySkillSourcesScript]]
         for (const args of preparationArgs) {
             const child = spawnProcess(deps.execPath, args, deps)
             children.push(child)
@@ -295,7 +292,7 @@ async function runBuild(watchMode: boolean, deps: BuildDependencies, runtimeOnly
 
         if (watchMode) {
             exits = createWatchExitController()
-            for (const args of [createBundleArgs(true), createCredentialsBundleArgs(true), createDeclarationArgs(true)]) {
+            for (const args of [createBundleArgs(true), createDeclarationArgs(true)]) {
                 const child = spawnProcess(deps.execPath, args, deps)
                 children.push(child)
                 exits.observe(child)

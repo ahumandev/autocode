@@ -33,6 +33,7 @@ logs/
 
 # OS
 Thumbs.db
+/Microsoft/Windows/PowerShell/ModuleAnalysisCache
 
 # Test coverage
 coverage/

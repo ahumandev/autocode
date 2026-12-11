@@ -1,6 +1,7 @@
 import { posix, win32 } from "node:path"
+import defaultAutocodeConfig from "../default-autocode.jsonc" with { type: "json" }
 
-export const DEFAULT_MEMORY_DIRECTORY = ".opencode/autocode/memory"
+export const DEFAULT_MEMORY_DIRECTORY = defaultAutocodeConfig.autocode.memory.directory
 
 function isWindowsAbsolutePath(value: string): boolean {
     return /^[a-zA-Z]:[/\\]/.test(value) || /^[/\\]{2}[^/\\]+[/\\][^/\\]+/.test(value)

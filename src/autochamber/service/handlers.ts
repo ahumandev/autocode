@@ -34,6 +34,9 @@ const CREDENTIAL_MESSAGES: Readonly<Record<CredentialServiceErrorCode, string>> 
   stale_revision: "Credential profile revision is stale.",
   profile_drift: "Credential profile cannot be safely updated.",
   write_failed: "Credential write failed.",
+  partial_write: "Credential mutation may have partially completed. Refresh and verify the profile before retrying.",
+  unknown_write: "Credential mutation outcome is unknown. Refresh and verify both stores before retrying.",
+  rolled_back: "Credential write failed and the native change was rolled back. Refresh before retrying.",
 };
 
 function settingsFailure(error: unknown): AutoChamberServiceResponse {
@@ -47,7 +50,7 @@ function settingsFailure(error: unknown): AutoChamberServiceResponse {
 function credentialFailure(code: CredentialServiceErrorCode): AutoChamberServiceResponse {
   if (!Object.hasOwn(CREDENTIAL_MESSAGES, code)) throw new Error("Unknown credential failure");
   const status = code === "profile_not_found" ? 404
-    : code === "write_failed" ? 500
+    : code === "write_failed" || code === "partial_write" || code === "unknown_write" || code === "rolled_back" ? 500
     : ["duplicate_profile", "profile_shadowed", "stale_revision", "profile_drift"].includes(code) ? 409 : 400;
   return new AutoChamberServiceResponse(status, { ok: false, error: { code, message: CREDENTIAL_MESSAGES[code] } });
 }
@@ -65,8 +68,7 @@ export function createAutoChamberServiceHandlers(bootstrap: AutoChamberServiceBo
   const profiles = createCredentialProfileService({
     async loadPolicy(): Promise<CredentialProviderPolicy> {
       const details = await loadAutocodeConfigDetails({});
-      if (details.failure !== undefined || details.config === undefined
-        || details.candidates.some((candidate): boolean => candidate.roles.includes("global") && candidate.state === "unreadable")) {
+      if (details.failure !== undefined || details.config === undefined) {
         throw new Error("Credential policy unavailable");
       }
       return details.config.credentials.provider;

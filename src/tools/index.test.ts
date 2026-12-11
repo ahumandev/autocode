@@ -1087,9 +1087,6 @@ function makeFs(files: Record<string, string>): ConfigFileSystem {
                 normalizedFiles[resolve(path)] = contents
             }
         },
-        writeFileSync(path: string, contents: string) {
-            normalizedFiles[resolve(path)] = contents
-        },
     }
 }
 

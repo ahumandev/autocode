@@ -8,7 +8,7 @@ import {
     type CredentialReadResult,
     type CredentialResolver,
 } from "./credentials/types"
-import { runCredentialsCli } from "./credentials-cli"
+import { runAutocodeCli, runCredentialsCli } from "./credentials-cli"
 import { createAutocodeCredentialsListTool } from "./tools/autocode_credentials_list"
 import { createToolContext } from "./tools/test_context"
 
@@ -52,7 +52,7 @@ describe("credentials CLI listing", (): void => {
         let stdout = ""
         let stderr = ""
 
-        const exitCode = await runCredentialsCli(["list"], {
+        const exitCode = await runAutocodeCli(["credentials", "list"], {
             platform: "darwin",
             credentialResolver: resolver,
             stdout: { write(text: string): void { stdout += text } },

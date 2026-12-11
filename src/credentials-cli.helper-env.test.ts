@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Buffer } from "node:buffer"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { randomUUID } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -15,7 +15,9 @@ const MAX_OUTPUT_BYTES = 16_384
 const SUCCESS_MARKER = "HELPER_ENV_ISOLATED\n"
 const PROBE_SOURCE = String.raw`
 import { mock } from "bun:test"
+import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
+import { join } from "node:path"
 import { PassThrough, Writable } from "node:stream"
 import { fileURLToPath } from "node:url"
 
@@ -31,9 +33,46 @@ try {
     if (!authorization) throw new Error("Missing probe input.")
     const expectedHelper = fileURLToPath(new URL("./credentials/windows-credentials.ps1", sourceUrl))
     const expectedExecutable = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+    const expectedConfig = join(process.env.OPENCODE_CONFIG_DIR, "autocode.jsonc")
+    const authenticationId = "0000000000000001"
     const allowedKeys = new Set(["SystemRoot", "WINDIR", "TEMP", "TMP"])
     const captures = []
     const requests = []
+    let configPayload
+
+    function configStamp() {
+        return configPayload === undefined ? "missing"
+            : createHash("sha256").update(Buffer.from(configPayload, "base64")).digest("hex").toUpperCase()
+    }
+
+    function respond(request) {
+        const error = { version: 1, status: "error", code: "denied" }
+        if (request.expectedSid !== sid) return error
+        if (request.operation === "identity") {
+            return { version: 1, status: "ok", identity: { sid, account: "synthetic-account" } }
+        }
+        if (request.operation === "profile-identity") {
+            return { version: 1, status: "ok", profileSid: sid, authenticationId }
+        }
+        if (request.authenticationId !== authenticationId) return error
+        if (request.operation === "profile-enumerate" || request.operation === "profile-pair-enumerate") {
+            return { version: 1, status: "ok", ids: [] }
+        }
+        if (request.operation === "profile-raw-read" && request.target === "AutoCode/v1/rest/" + id
+            || request.operation === "profile-pair-read" && request.target === "AutoCode/v2/rest/" + id) {
+            return { version: 1, status: "missing", nativeCode: 1168 }
+        }
+        if (request.operation === "profile-config-read" && request.path === expectedConfig) {
+            return configPayload === undefined ? { version: 1, status: "missing", nativeCode: 2 }
+                : { version: 1, status: "ok", payload: configPayload, stamp: configStamp() }
+        }
+        if (request.operation === "profile-config-write" && request.path === expectedConfig
+            && request.expectedStamp === configStamp()) {
+            configPayload = request.payload
+            return { version: 1, status: "ok" }
+        }
+        return error
+    }
 
     function observedSpawn(command, args, options) {
         const capture = { helper: false, safe: false, closed: false }
@@ -65,9 +104,7 @@ try {
             final(callback) {
                 const request = JSON.parse(input)
                 requests.push(request)
-                const response = request.operation === "identity"
-                    ? { version: 1, status: "ok", identity: { sid, account: "synthetic-account" } }
-                    : { version: 1, status: "ok" }
+                const response = respond(request)
                 callback()
                 setImmediate(() => {
                     child.stdout.end(JSON.stringify(response) + "\n")
@@ -90,13 +127,18 @@ try {
         "import-env", "--provider", "windows-credential-manager", "--kind", "rest",
         "--key", id, "--expected-sid", sid,
     ]) : 1
-    const write = requests[1]
-    passed = code === 0 && captures.length === 2
+    const writes = requests.filter((request) => request.operation === "profile-config-write")
+    passed = code === 0 && captures.length === requests.length && captures.length > 2
         && captures.every((capture) => capture.helper && capture.safe && capture.closed)
         && requests[0]?.operation === "identity" && requests[0]?.expectedSid === sid
-        && write?.operation === "write" && write?.expectedSid === sid
-        && write?.target === "AutoCode/v1/rest/" + id
-        && JSON.parse(write.payload).fields.authorization === authorization
+        && requests.some((request) => request.operation === "profile-identity")
+        && requests.some((request) => request.operation === "profile-raw-read")
+        && requests.some((request) => request.operation === "profile-pair-read")
+        && requests.every((request) => request.expectedSid === sid
+            && (request.operation === "identity" || request.operation === "profile-identity"
+                || request.authenticationId === authenticationId))
+        && writes.length === 1 && writes[0].expectedStamp === "missing"
+        && JSON.parse(Buffer.from(configPayload, "base64").toString("utf8")).autocode.credentials.windows.rest[id].authorization === authorization
 } catch { }
 process.stdout.write(passed ? "HELPER_ENV_ISOLATED\n" : "HELPER_ENV_PROBE_FAILED\n")
 process.exitCode = passed ? 0 : 1
@@ -112,11 +154,11 @@ async function safely<T>(stage: string, action: () => Promise<T>): Promise<T> {
     }
 }
 
-async function runProbe(environment: NodeJS.ProcessEnv, authorization: string): Promise<ProbeResult> {
+async function runProbe(environment: NodeJS.ProcessEnv, authorization: string, cwd: string): Promise<ProbeResult> {
     let child: ChildProcessWithoutNullStreams
     try {
         child = spawn(process.execPath, ["--eval", PROBE_SOURCE], {
-            cwd: environment.OPENCODE_CONFIG_DIR,
+            cwd,
             env: environment,
             stdio: ["pipe", "pipe", "pipe"],
             shell: false,
@@ -199,19 +241,25 @@ describe.skipIf(process.platform !== "win32")("Windows CLI helper environment", 
         const id = `AUTOCODE_CLI_HELPER_ENV_${randomUUID().replaceAll("-", "").toUpperCase()}`
         const authorization = `synthetic-helper-env-${randomUUID()}`
         try {
+            const cwd = join(root, "working")
+            const configRoot = join(root, "config")
+            await safely("temporary-directories", async (): Promise<void> => {
+                await mkdir(cwd)
+                await mkdir(configRoot)
+            })
             const result = await runProbe({
                 SystemRoot: WINDOWS_ROOT,
                 WINDIR: WINDOWS_ROOT,
                 TEMP: root,
                 TMP: root,
-                OPENCODE_CONFIG_DIR: root,
+                OPENCODE_CONFIG_DIR: configRoot,
                 CLI_HELPER_ENV_SOURCE_URL: new URL("./credentials-cli.ts", import.meta.url).href,
                 CLI_HELPER_ENV_ID: id,
                 CLI_HELPER_ENV_SID: TEST_SID,
                 [`AUTOCODE_REST_${id}_AUTHORIZATION`]: authorization,
-            }, authorization)
+            }, authorization, cwd)
             expect(result.privateOutput, "Child output must not expose synthetic authorization.").toBe(true)
-            expect(result.isolatedMarker, "Probe must intercept two safe fake helper launches.").toBe(true)
+            expect(result.isolatedMarker, "Probe must intercept safe guarded helper launches.").toBe(true)
             expect(result.successfulExit, "CLI helper environment probe must exit successfully.").toBe(true)
         } finally {
             await safely("temporary-cleanup", (): Promise<void> =>

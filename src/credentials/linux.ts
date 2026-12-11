@@ -11,7 +11,7 @@ import {
     type CredentialProvider,
     type CredentialReadResult,
 } from "./types"
-import { parseCredentialEnvelope } from "./validation"
+import { parseCredentialEnvelope, serializeCredentialEnvelope, validateCredentialProfile } from "./validation"
 
 export interface LinuxSecretServiceProviderOptions {
     timeoutMs?: number
@@ -76,7 +76,7 @@ interface DbusRuntime {
     Variant: new (signature: string, value: unknown) => unknown
 }
 
-interface RemoteCall {
+export interface LinuxSecretServiceCall {
     destination: string
     path: string
     interface: string
@@ -86,6 +86,42 @@ interface RemoteCall {
     replySignature: string
     replyLength: number
     nameOwnerLookup?: boolean
+}
+
+type RemoteCall = LinuxSecretServiceCall
+
+export interface LinuxSecretServiceWriteTransport {
+    connect(address: string): Promise<void>
+    call(call: LinuxSecretServiceCall, cleanup?: boolean): Promise<unknown[]>
+    assertPrimary(): void
+    assertTransport(): void
+    stopPrimaryTimer(): void
+    isLive(): boolean
+    dispose(): CredentialError | undefined
+}
+
+export interface LinuxSecretServiceWriteTransportFactory {
+    create(deadline: number): { transport: LinuxSecretServiceWriteTransport; variant(signature: string, value: unknown): unknown }
+}
+
+export type LinuxProfileWriteGuard =
+    | { kind: CredentialKind; id: string; status: "missing" }
+    | { kind: CredentialKind; id: string; status: "found"; profile: unknown }
+
+export class LinuxProfilePreconditionError extends CredentialError {
+    constructor() {
+        super("failed")
+        this.name = "LinuxProfilePreconditionError"
+        this.message = "Credential profile changed or could not be verified."
+    }
+}
+
+export class LinuxProfilePartialError extends CredentialError {
+    constructor() {
+        super("failed")
+        this.name = "LinuxProfilePartialError"
+        this.message = "Credential mutation may have completed; verify the native store before retrying."
+    }
 }
 
 interface PendingCall {
@@ -1343,6 +1379,251 @@ async function enumerateLinuxCredentialIds(
         throw new CredentialError("failed")
     }
     return result
+}
+
+function canonicalLinuxProfile(kind: CredentialKind, profile: unknown): string {
+    const validated = validateCredentialProfile(kind, profile)
+    if (validated.status !== "found") throw new CredentialError("incomplete")
+    const fields = validated.profile as unknown as Record<string, string>
+    return JSON.stringify(Object.keys(fields).sort().map((key: string): [string, string] => [key, fields[key]]))
+}
+
+function prepareLinuxGuard(kind: CredentialKind, id: string, guard: LinuxProfileWriteGuard): string | undefined {
+    if (typeof guard !== "object" || guard === null || Array.isArray(guard) || types.isProxy(guard)) {
+        throw new CredentialError("invalid")
+    }
+    const prototype: unknown = Object.getPrototypeOf(guard)
+    const keys = Reflect.ownKeys(guard)
+    if ((prototype !== Object.prototype && prototype !== null)
+        || keys.some((key: string | symbol): boolean => typeof key !== "string"
+            || !["kind", "id", "status", "profile"].includes(key))) {
+        throw new CredentialError("invalid")
+    }
+    for (const key of keys) {
+        const descriptor = Object.getOwnPropertyDescriptor(guard, key)
+        if (descriptor === undefined || !descriptor.enumerable || !Object.hasOwn(descriptor, "value")) {
+            throw new CredentialError("invalid")
+        }
+    }
+    if (ownValue(guard, "kind") !== kind || ownValue(guard, "id") !== id) throw new CredentialError("invalid")
+    if (ownValue(guard, "status") === "missing" && !Object.hasOwn(guard, "profile")) return undefined
+    if (ownValue(guard, "status") === "found" && Object.hasOwn(guard, "profile")) {
+        return canonicalLinuxProfile(kind, ownValue(guard, "profile"))
+    }
+    throw new CredentialError("invalid")
+}
+
+function nativeLinuxWriteTransport(deadline: number): {
+    transport: LinuxSecretServiceWriteTransport
+    variant(signature: string, value: unknown): unknown
+} {
+    const require = createRequire(import.meta.url)
+    const module: unknown = require("dbus-next")
+    const createConnection: unknown = require("dbus-next/lib/connection")
+    const Message = ownValue(module, "Message")
+    const Variant = ownValue(module, "Variant")
+    if (typeof createConnection !== "function" || typeof Message !== "function" || typeof Variant !== "function") {
+        throw new CredentialError("failed")
+    }
+    const runtime = { createConnection, Message, Variant } as DbusRuntime
+    return {
+        transport: new SecretServiceBus(runtime, deadline),
+        variant(signature: string, value: unknown): unknown { return new runtime.Variant(signature, value) },
+    }
+}
+
+async function mutateLinuxProfile(
+    kind: CredentialKind, id: string, profile: unknown, guard: LinuxProfileWriteGuard, remove: boolean,
+    timeoutMs: number, factory?: LinuxSecretServiceWriteTransportFactory,
+): Promise<void> {
+    validateIdentity(kind, id)
+    const expected = prepareLinuxGuard(kind, id, guard)
+    if (remove && expected === undefined) throw new CredentialError("invalid")
+    let payload: Buffer | undefined
+    if (!remove) {
+        const validated = validateCredentialProfile(kind, profile)
+        if (validated.status !== "found") throw new CredentialError("incomplete")
+        payload = Buffer.from(serializeCredentialEnvelope(kind, validated.profile), "utf8")
+    }
+    let bus: LinuxSecretServiceWriteTransport | undefined
+    let owner: string | undefined
+    let session: string | undefined
+    let attempted = false
+    let failure: CredentialError | undefined
+    try {
+        if (factory === undefined && process.platform !== "linux") throw new CredentialError("unsupported")
+        const address = factory === undefined ? process.env.DBUS_SESSION_BUS_ADDRESS : "injected"
+        if (address === undefined || address === "") throw new CredentialError("unavailable")
+        const target = factory === undefined ? parseBusAddress(address) : address
+        const created = factory === undefined ? nativeLinuxWriteTransport(performance.now() + timeoutMs)
+            : factory.create(performance.now() + timeoutMs)
+        bus = created.transport
+        await bus.connect(target)
+        const hello = await bus.call({
+            destination: BUS_NAME, path: BUS_PATH, interface: BUS_NAME, member: "Hello",
+            signature: "", body: [], replySignature: "s", replyLength: 1,
+        })
+        if (!isUniqueName(hello[0])) throw new CredentialError("failed")
+        const ownerReply = await bus.call({
+            destination: BUS_NAME, path: BUS_PATH, interface: BUS_NAME, member: "GetNameOwner",
+            signature: "s", body: [SERVICE_NAME], replySignature: "s", replyLength: 1, nameOwnerLookup: true,
+        })
+        if (!isUniqueName(ownerReply[0])) throw new CredentialError("failed")
+        owner = ownerReply[0]
+        const attributes = { application: "autocode", kind, profile: id }
+        const search = await bus.call({
+            destination: owner, path: SERVICE_PATH, interface: SERVICE_INTERFACE, member: "SearchItems",
+            signature: "a{ss}", body: [attributes], replySignature: "aoao", replyLength: 2,
+        })
+        const item = selectedItem(search)
+        if ((item === undefined) !== (expected === undefined)) throw new LinuxProfilePreconditionError()
+        if (item !== undefined) {
+            const locked = await bus.call({
+                destination: owner, path: item, interface: PROPERTIES_INTERFACE, member: "Get",
+                signature: "ss", body: [ITEM_INTERFACE, "Locked"], replySignature: "v", replyLength: 1,
+            })
+            const lockedValue = variantValue(locked[0], "b")
+            if (typeof lockedValue !== "boolean") throw new CredentialError("invalid")
+            if (lockedValue) throw new CredentialError("locked")
+            const itemAttributes = await bus.call({
+                destination: owner, path: item, interface: PROPERTIES_INTERFACE, member: "Get",
+                signature: "ss", body: [ITEM_INTERFACE, "Attributes"], replySignature: "v", replyLength: 1,
+            })
+            validateAttributes(variantValue(itemAttributes[0], "a{ss}"), attributes)
+        }
+        if (!remove || item !== undefined) {
+            const opened = await bus.call({
+                destination: owner, path: SERVICE_PATH, interface: SERVICE_INTERFACE, member: "OpenSession",
+                signature: "sv", body: ["plain", created.variant("s", "")], replySignature: "vo", replyLength: 2,
+            })
+            if (!isObjectPath(opened[1]) || opened[1] === "/") throw new CredentialError("invalid")
+            session = opened[1]
+            if (variantValue(opened[0], "s") !== "") throw new CredentialError("invalid")
+        }
+        if (item !== undefined && session !== undefined) {
+            const secret = await bus.call({
+                destination: owner, path: item, interface: ITEM_INTERFACE, member: "GetSecret",
+                signature: "o", body: [session], replySignature: "(oayays)", replyLength: 1,
+            })
+            let current: string
+            try {
+                current = canonicalLinuxProfile(kind, parseSecret(kind, secret, session))
+            } catch {
+                throw new LinuxProfilePreconditionError()
+            }
+            if (current !== expected) throw new LinuxProfilePreconditionError()
+        }
+        let collection: string | undefined
+        if (item === undefined) {
+            const alias = await bus.call({
+                destination: owner, path: SERVICE_PATH, interface: SERVICE_INTERFACE, member: "ReadAlias",
+                signature: "s", body: ["default"], replySignature: "o", replyLength: 1,
+            })
+            if (!isObjectPath(alias[0]) || alias[0] === "/") throw new CredentialError("unavailable")
+            collection = alias[0]
+        }
+        // Recheck identity immediately before mutation; Secret Service provides no compare-and-swap.
+        const recheck = await bus.call({
+            destination: owner, path: SERVICE_PATH, interface: SERVICE_INTERFACE, member: "SearchItems",
+            signature: "a{ss}", body: [attributes], replySignature: "aoao", replyLength: 2,
+        })
+        if (selectedItem(recheck) !== item) throw new LinuxProfilePreconditionError()
+        bus.assertPrimary()
+        if (remove && item !== undefined) {
+            attempted = true
+            const deleted = await bus.call({
+                destination: owner, path: item, interface: ITEM_INTERFACE, member: "Delete",
+                signature: "", body: [], replySignature: "o", replyLength: 1,
+            })
+            if (deleted[0] !== "/") throw new CredentialError("failed")
+        } else if (payload !== undefined && session !== undefined) {
+            const secret = [session, Buffer.alloc(0), payload, "application/json"]
+            attempted = true
+            if (item !== undefined) {
+                await bus.call({
+                    destination: owner, path: item, interface: ITEM_INTERFACE, member: "SetSecret",
+                    signature: "(oayays)", body: [secret], replySignature: "", replyLength: 0,
+                })
+            } else if (collection !== undefined) {
+                const properties = {
+                    "org.freedesktop.Secret.Item.Label": created.variant("s", `autocode ${kind} ${id}`),
+                    "org.freedesktop.Secret.Item.Attributes": created.variant("a{ss}", attributes),
+                }
+                const result = await bus.call({
+                    destination: owner, path: collection, interface: "org.freedesktop.Secret.Collection",
+                    member: "CreateItem", signature: "a{sv}(oayays)b", body: [properties, secret, false],
+                    replySignature: "oo", replyLength: 2,
+                })
+                if (!isObjectPath(result[0]) || result[0] === "/" || result[1] !== "/") {
+                    throw new CredentialError("failed")
+                }
+            } else {
+                throw new CredentialError("failed")
+            }
+        } else {
+            throw new CredentialError("failed")
+        }
+        bus.assertPrimary()
+    } catch (error: unknown) {
+        if (attempted) {
+            failure = new LinuxProfilePartialError()
+        } else {
+            try {
+                failure = !types.isProxy(error) && error instanceof LinuxProfilePreconditionError
+                    ? new LinuxProfilePreconditionError() : sanitizedError(error)
+            } catch {
+                failure = new CredentialError("failed")
+            }
+        }
+    } finally {
+        payload?.fill(0)
+        if (bus !== undefined) {
+            try {
+                bus.stopPrimaryTimer()
+                if (session !== undefined && owner !== undefined) {
+                    if (bus.isLive()) {
+                        await bus.call({
+                            destination: owner, path: session, interface: "org.freedesktop.Secret.Session",
+                            member: "Close", signature: "", body: [], replySignature: "", replyLength: 0,
+                        }, true)
+                        bus.assertTransport()
+                    } else {
+                        throw new CredentialError("failed")
+                    }
+                }
+            } catch (error: unknown) {
+                failure ??= attempted ? new LinuxProfilePartialError() : cleanupError(error)
+            }
+            try {
+                const disposalFailure = bus.dispose()
+                if (disposalFailure !== undefined) {
+                    failure ??= attempted ? new LinuxProfilePartialError() : new CredentialError("failed")
+                }
+            } catch {
+                failure ??= attempted ? new LinuxProfilePartialError() : new CredentialError("failed")
+            }
+        }
+    }
+    if (failure !== undefined) throw failure
+}
+
+export interface LinuxSecretServiceWriter {
+    write(kind: CredentialKind, normalizedId: string, profile: unknown, guard: LinuxProfileWriteGuard): Promise<void>
+    delete(kind: CredentialKind, normalizedId: string, guard: LinuxProfileWriteGuard): Promise<void>
+}
+
+export function createLinuxSecretServiceWriter(
+    options?: LinuxSecretServiceProviderOptions, factory?: LinuxSecretServiceWriteTransportFactory,
+): LinuxSecretServiceWriter {
+    const timeoutMs = resolveTimeout(options)
+    return {
+        async write(kind: CredentialKind, normalizedId: string, profile: unknown, guard: LinuxProfileWriteGuard): Promise<void> {
+            return mutateLinuxProfile(kind, normalizedId, profile, guard, false, timeoutMs, factory)
+        },
+        async delete(kind: CredentialKind, normalizedId: string, guard: LinuxProfileWriteGuard): Promise<void> {
+            return mutateLinuxProfile(kind, normalizedId, undefined, guard, true, timeoutMs, factory)
+        },
+    }
 }
 
 // Linux UNVALIDATED; only the current-login filesystem session bus is supported, never discovery or autolaunch.

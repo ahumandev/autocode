@@ -10,7 +10,6 @@ import {
     type BuildDependencies,
     build,
     createBundleArgs,
-    createCredentialsBundleArgs,
     createDeclarationArgs,
     repositoryRoot,
     resolveTypeScriptCli,
@@ -75,8 +74,8 @@ const helperFilename = "windows-credentials.ps1"
 const helperDirectory = join(repositoryRoot, "src", "credentials")
 const helperSource = join(helperDirectory, helperFilename)
 const helperTarget = join(repositoryRoot, "dist", helperFilename)
-const commandNames = ["plugin", "credentials CLI", "declarations", "skills"]
-const watcherNames = ["plugin", "credentials CLI", "declarations"]
+const commandNames = ["plugin and CLI", "declarations", "skills"]
+const watcherNames = ["plugin and CLI", "declarations"]
 
 function createChild(closeWhenKilled: boolean = true): FakeChild {
     const child = new EventEmitter() as unknown as FakeChild
@@ -122,8 +121,8 @@ function createEnvironment(onSpawn: (call: SpawnCall) => ChildProcess = (call): 
     const unregisteredSignals: NodeJS.Signals[] = []
     const dependencies: BuildDependencies = {
         execPath: "/test/bun",
-        rm: (async (): Promise<void> => {
-            events.push("rm")
+        rm: (async (path): Promise<void> => {
+            events.push(`rm:${path}`)
         }) as BuildDependencies["rm"],
         copyFile: ((source: string, target: string): Promise<void> => {
             const pending = createPendingCopy()
@@ -267,19 +266,6 @@ test("creates exact portable bundle and declaration arguments", (): void => {
         "dbus-next",
     ])
     expect(createBundleArgs(true)).toEqual([...createBundleArgs(false), "--watch"])
-    expect(createCredentialsBundleArgs(false)).toEqual([
-        "build",
-        join(repositoryRoot, "src", "credentials-cli.ts"),
-        "--outdir",
-        join(repositoryRoot, "dist"),
-        "--target",
-        "node",
-        "--format",
-        "esm",
-        "--external",
-        "dbus-next",
-    ])
-    expect(createCredentialsBundleArgs(true)).toEqual([...createCredentialsBundleArgs(false), "--watch"])
     expect(createDeclarationArgs(false)).toEqual([
         resolveTypeScriptCli(),
         "--project",
@@ -310,10 +296,9 @@ test("build preserves the live dist entrypoint and awaits plugin, CLI, declarati
         expect(environment.copyCalls[0].target).toBe(helperTarget)
         expect(environment.watchCalls).toHaveLength(0)
         expect(result.settled).toBe(false)
-        expect(environment.events).toEqual(["spawn:build", "spawn:build", `spawn:${resolveTypeScriptCli()}`, `spawn:${copySkillsScript}`, "copy:helper"])
+        expect(environment.events).toEqual([`rm:${join(repositoryRoot, "dist", "credentials-cli.js")}`, "spawn:build", `spawn:${resolveTypeScriptCli()}`, `spawn:${copySkillsScript}`, "copy:helper"])
         expect(environment.spawnCalls.map((call): [string, string[], SpawnOptions] => [call.command, call.args, call.options])).toEqual([
             ["/test/bun", createBundleArgs(false), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
-            ["/test/bun", createCredentialsBundleArgs(false), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
             ["/test/bun", createDeclarationArgs(false), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
             ["/test/bun", [copySkillsScript], { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
         ])
@@ -323,6 +308,24 @@ test("build preserves the live dist entrypoint and awaits plugin, CLI, declarati
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
+    }
+})
+
+test("build and watch remove only the obsolete CLI bundle", async (): Promise<void> => {
+    for (const mode of ["build", "watch"] as const) {
+        const environment = mode === "watch" ? createWatchEnvironment() : createEnvironment()
+        const removals: Array<[unknown, unknown]> = []
+        environment.dependencies.rm = (async (path, options): Promise<void> => {
+            removals.push([path, options])
+        }) as BuildDependencies["rm"]
+        const result = observeResult(mode === "watch" ? watch(environment.dependencies) : build(environment.dependencies))
+        try {
+            if (mode === "watch") await waitForSpawnCalls(environment, 3)
+            else await result.promise
+            expect(removals).toEqual([[join(repositoryRoot, "dist", "credentials-cli.js"), { force: true }]])
+        } finally {
+            await finishRun(environment, result)
+        }
     }
 })
 
@@ -380,14 +383,14 @@ test.each(["EACCES", "ENOENT"])("build rejects initial helper copy failure %s", 
         await flushUntil((): boolean => environment.copyCalls.length === 1)
         environment.copyCalls[0].reject(error)
         await expect(result.promise).rejects.toBe(error)
-        expect(environment.spawnCalls).toHaveLength(4)
+        expect(environment.spawnCalls).toHaveLength(3)
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
     }
 })
 
-test("watch awaits skills and initial helper copy before starting three child watchers", async (): Promise<void> => {
+test("watch awaits skills and initial helper copy before starting two child watchers", async (): Promise<void> => {
     const environment = createWatchEnvironment()
     environment.helper.automatic = false
     const result = observeResult(watch(environment.dependencies))
@@ -402,17 +405,16 @@ test("watch awaits skills and initial helper copy before starting three child wa
         expect(environment.copyCalls[0].target).toBe(helperTarget)
         expect(result.settled).toBe(false)
         environment.copyCalls[0].resolve()
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
 
-        expect(environment.events).toEqual([`spawn:${copySkillsScript}`, "watch:helper", "copy:helper", "spawn:build", "spawn:build", `spawn:${resolveTypeScriptCli()}`])
+        expect(environment.events).toEqual([`rm:${join(repositoryRoot, "dist", "credentials-cli.js")}`, `spawn:${copySkillsScript}`, "watch:helper", "copy:helper", "spawn:build", `spawn:${resolveTypeScriptCli()}`])
         expect(environment.spawnCalls.slice(1).map((call): [string, string[], SpawnOptions] => [call.command, call.args, call.options])).toEqual([
             ["/test/bun", createBundleArgs(true), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
-            ["/test/bun", createCredentialsBundleArgs(true), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
             ["/test/bun", createDeclarationArgs(true), { cwd: repositoryRoot, shell: false, stdio: "inherit" }],
         ])
         environment.spawnCalls[1].child.close(0)
         await result.promise
-        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([0, 1, 1])
+        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([0, 1])
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
@@ -424,7 +426,7 @@ test("watch filters unrelated filenames and recopies helper changes, renames, bu
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         const watcher = environment.watchCalls[0].watcher
         watcher.change("change", "other.ps1")
         watcher.change("rename", Buffer.from("other.ps1"))
@@ -456,7 +458,7 @@ test("watch serializes queued helper updates and preserves the latest asset", as
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         const watcher = environment.watchCalls[0].watcher
         environment.helper.automatic = false
         environment.helper.source = "first update"
@@ -546,12 +548,12 @@ test.each(["skills", ...watcherNames])("watch cleans up after synchronous %s spa
     }
 })
 
-test.each(watcherNames)("watch kills both siblings and waits for each close after %s watcher failure", async (name: string): Promise<void> => {
+test.each(watcherNames)("watch kills sibling and waits for close after %s watcher failure", async (name: string): Promise<void> => {
     const environment = createWatchEnvironment()
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         const watchers = environment.spawnCalls.slice(1).map((call): FakeChild => call.child)
         const failed = watchers[watcherNames.indexOf(name)]
         const siblings = watchers.filter((child): boolean => child !== failed)
@@ -559,15 +561,12 @@ test.each(watcherNames)("watch kills both siblings and waits for each close afte
         failed.close(7)
         await flushMicrotasks()
 
-        expect(siblings.map((child): number => child.killCount)).toEqual([1, 1])
+        expect(siblings.map((child): number => child.killCount)).toEqual([1])
         expect(failed.killCount).toBe(0)
         expect(environment.watchCalls[0].watcher.closeCount).toBe(1)
         expect(result.settled).toBe(false)
         expect(environment.unregisteredSignals).toHaveLength(0)
         siblings[0].close(0)
-        await flushMicrotasks()
-        expect(result.settled).toBe(false)
-        siblings[1].close(0)
         await expect(result.promise).rejects.toThrow("Build watcher exited with code 7.")
         expectCleanup(environment)
     } finally {
@@ -577,14 +576,14 @@ test.each(watcherNames)("watch kills both siblings and waits for each close afte
 
 test("watch rejects child error events and terminates all child watchers", async (): Promise<void> => {
     const environment = createWatchEnvironment()
-    const error = new Error("credentials watcher failed")
+    const error = new Error("declaration watcher failed")
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         environment.spawnCalls[2].child.fail(error)
         await expect(result.promise).rejects.toBe(error)
-        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1, 1])
+        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1])
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
@@ -597,13 +596,13 @@ test("watch rejects helper recopy failures and terminates all child watchers", a
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         environment.helper.automatic = false
         environment.watchCalls[0].watcher.change("change", helperFilename)
         await flushUntil((): boolean => environment.copyCalls.length === 2)
         environment.copyCalls[1].reject(error)
         await expect(result.promise).rejects.toBe(error)
-        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1, 1])
+        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1])
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
@@ -615,7 +614,7 @@ test("watch tolerates transient ENOENT during recopy and copies the replacement 
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         const watcher = environment.watchCalls[0].watcher
         environment.helper.automatic = false
         watcher.change("rename", helperFilename)
@@ -624,7 +623,7 @@ test("watch tolerates transient ENOENT during recopy and copies the replacement 
         await flushMicrotasks()
         expect(result.settled).toBe(false)
         expect(watcher.closeCount).toBe(0)
-        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([0, 0, 0])
+        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([0, 0])
 
         environment.helper.source = "replacement helper"
         watcher.change("rename", helperFilename)
@@ -644,10 +643,10 @@ test("watch rejects asset watcher errors and terminates child watchers", async (
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         environment.watchCalls[0].watcher.fail(error)
         await expect(result.promise).rejects.toBe(error)
-        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1, 1])
+        expect(environment.spawnCalls.slice(1).map((call): number => call.child.killCount)).toEqual([1, 1])
         expectCleanup(environment)
     } finally {
         await finishRun(environment, result)
@@ -680,7 +679,7 @@ test.each(["SIGINT", "SIGTERM"] as const)("watch handles %s by closing watchers,
     const result = observeResult(watch(environment.dependencies))
 
     try {
-        await waitForSpawnCalls(environment, 4)
+        await waitForSpawnCalls(environment, 3)
         environment.helper.automatic = false
         const watcher = environment.watchCalls[0].watcher
         watcher.change("change", helperFilename)
@@ -692,7 +691,7 @@ test.each(["SIGINT", "SIGTERM"] as const)("watch handles %s by closing watchers,
         environment.signalHandlers.get(signal)?.()
         await flushMicrotasks()
 
-        expect(children.map((child): number => child.killCount)).toEqual([1, 1, 1])
+        expect(children.map((child): number => child.killCount)).toEqual([1, 1])
         expect(watcher.closeCount).toBe(1)
         expect(result.settled).toBe(false)
         expect(environment.unregisteredSignals).toHaveLength(0)

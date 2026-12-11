@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { Buffer } from "node:buffer"
 import { randomUUID } from "node:crypto"
 import { Readable } from "node:stream"
-import { runCredentialsCli, type CredentialsCliDependencies } from "./credentials-cli"
+import { runAutocodeCli, runCredentialsCli, type CredentialsCliDependencies } from "./credentials-cli"
 import { CredentialError, type CredentialErrorCode, type CredentialKind } from "./credentials/types"
 import { serializeCredentialEnvelope } from "./credentials/validation"
 
@@ -29,6 +29,7 @@ const USAGE = "Invalid credentials command or options. Use --help."
 const SID_GUIDANCE = "Windows writes require a nonempty --expected-sid matching the current token."
 const TTY_GUIDANCE = "Hidden input requires stdin and prompt output TTYs with working raw-mode support. Use --stdin instead."
 const SAVED = "Credential profile saved.\n"
+const SPLIT_UNKNOWN = "Credential change outcome is unknown; inspect both stores before retrying."
 const ERROR_MESSAGES: Readonly<Record<CredentialErrorCode, string>> = {
     locked: "Credential store is locked.",
     denied: "Credential access or identity assertion denied.",
@@ -90,6 +91,17 @@ function makeHarness(overrides: CredentialsCliDependencies = {}): Harness {
             windowsCalls.push(args)
             await overrides.writeWindowsProfile?.(...args)
         },
+        getWindowsProfilePin: overrides.getWindowsProfilePin ?? (async (): Promise<{ sid: string; authenticationId: string }> =>
+            ({ sid: SID, authenticationId: "0000000000000001" })),
+        inventoryWindowsSplitProfiles: overrides.inventoryWindowsSplitProfiles ?? (async () =>
+            ({ status: "ok", configRevision: "missing", profiles: [] })),
+        setGuardedWindowsSplitProfile: overrides.setGuardedWindowsSplitProfile ?? (async (kind, id, profile, pin) => {
+            const args: Parameters<WindowsWriter> = [kind, id, profile as Parameters<WindowsWriter>[2], { expectedSid: pin.sid }]
+            windowsCalls.push(args)
+            await overrides.writeWindowsProfile?.(...args)
+            return { status: "written" }
+        }),
+        deleteGuardedWindowsSplitProfile: overrides.deleteGuardedWindowsSplitProfile,
         writePlaintextProfile: async (...args: Parameters<PlaintextWriter>): Promise<void> => {
             plaintextCalls.push(args)
             await overrides.writePlaintextProfile?.(...args)
@@ -137,7 +149,7 @@ function expectNoLeaks(harness: Harness, values: readonly string[]): void {
 function expectFailure(harness: Harness, result: number, message: string, guidance: readonly string[] = []): void {
     expect(result === 1).toBe(true)
     expect(harness.output.stdout === "").toBe(true)
-    expect(harness.output.prompt === "").toBe(true)
+    expect(["", "Windows profile does not exist; it will be created.\n"].includes(harness.output.prompt)).toBe(true)
     expect(harness.output.stderr === [...guidance, message].join("\n") + "\n").toBe(true)
 }
 
@@ -158,9 +170,74 @@ function expectSaved(
     expect(calls[0]?.[1] === id).toBe(true)
     expect(JSON.stringify(calls[0]?.[2]) === JSON.stringify(profile)).toBe(true)
     expect(harness.output.stdout === SAVED).toBe(true)
-    expect(harness.output.prompt === "").toBe(true)
+    expect(["", "Windows profile does not exist; it will be created.\n"].includes(harness.output.prompt)).toBe(true)
     expectNoLeaks(harness, Object.values(profile))
 }
+
+describe("autocode CLI routing", (): void => {
+    test.each([
+        ["no arguments", []],
+        ["long option", ["--help"]],
+        ["short option", ["-h"]],
+    ] as [string, string[]][])("top-level help is discoverable: %s", async (_name, args): Promise<void> => {
+        const input = guardedInput()
+        const harness = makeHarness({ stdin: input.input })
+        expect(await runAutocodeCli(args, harness.deps)).toBe(0)
+        expect(harness.output.stdout).toContain("autocode credentials --help")
+        expect(harness.output.stderr).toBe("")
+        expect(input.readCount).toBe(0)
+        expectNoWrites(harness)
+    })
+
+    test.each([
+        ["no subcommand", ["credentials"]],
+        ["long option", ["credentials", "--help"]],
+        ["subcommand option", ["credentials", "set", "-h"]],
+    ] as [string, string[]][])(
+        "credentials help lists commands: %s", async (_name, args): Promise<void> => {
+            const harness = makeHarness()
+            expect(await runAutocodeCli(args, harness.deps)).toBe(0)
+            for (const command of ["identity", "list", "set", "import-env"]) {
+                expect(harness.output.stdout).toContain(`autocode credentials ${command}`)
+            }
+            expect(harness.output.stdout).toContain("set and import-env overwrite existing profiles")
+            expect(harness.output.stdout).toContain("Windows set and import-env use guarded split storage")
+            expect(harness.output.stdout).toContain("autocode.credentials.text.KIND.ID")
+            expect(harness.output.stdout).toContain("autocode.credentials.windows.KIND.ID")
+            for (const command of ["inspect", "create|update|delete", "provider-policy"]) {
+                expect(harness.output.stdout).toContain(`autocode credentials ${command}`)
+            }
+            expectNoWrites(harness)
+        },
+    )
+
+    test("rejects unknown commands without exposing arguments", async (): Promise<void> => {
+        for (const args of [[sentinel()], ["credentials", sentinel()], ["--help", sentinel()]]) {
+            const harness = makeHarness()
+            expect(await runAutocodeCli(args, harness.deps)).toBe(1)
+            expect(harness.output.stderr).toContain("Use")
+            expectNoLeaks(harness, [args[args.length - 1]])
+            expectNoWrites(harness)
+        }
+    })
+
+    test("routes identity and enforces SID before writes", async (): Promise<void> => {
+        const identity = makeHarness()
+        expect(await runAutocodeCli(["credentials", "identity"], identity.deps)).toBe(0)
+        expect(identity.output.stdout).toContain(SID)
+        const denied = makeHarness()
+        expect(await runAutocodeCli(["credentials", ...commandArgs(), "--stdin"], denied.deps)).toBe(1)
+        expect(denied.output.stderr).toContain(SID_GUIDANCE)
+        expectNoWrites(denied)
+    })
+
+    test.each(["set", "import-env"] as const)("routes %s with credential flags", async (command): Promise<void> => {
+        const profile = { connection: sentinel() }
+        const harness = makeHarness({ stdin: stdinJson(profile), env: environmentFor("db", "SELECTED", profile) })
+        const result = await runAutocodeCli(["credentials", ...windowsArgs("db", "selected", command)], harness.deps)
+        expectSaved(harness, result, "db", "SELECTED", profile)
+    })
+})
 
 function minimalProfile(kind: CredentialKind, value: string): Record<string, string> {
     if (kind === "ssh") return { host: value }
@@ -325,6 +402,18 @@ describe("runCredentialsCli argument validation", (): void => {
 })
 
 describe("runCredentialsCli SID preflight and providers", (): void => {
+    test("explicit Windows split delete rejects missing profiles before input or writes", async (): Promise<void> => {
+        const input = guardedInput()
+        const harness = makeHarness({ stdin: input.input })
+        const result = await runCredentialsCli([
+            "delete", "--provider", "windows", "--kind", "db", "--key", "selected", "--expected-sid", SID,
+        ], harness.deps)
+        expectFailure(harness, result, ERROR_MESSAGES.missing, [CONTEXT])
+        expect(input.readCount).toBe(0)
+        expect(harness.identityCalls.length).toBe(1)
+        expectNoWrites(harness)
+    })
+
     for (const provider of PROVIDERS) {
         for (const command of ["set", "import-env"] as const) {
             test.each([
@@ -400,6 +489,19 @@ describe("runCredentialsCli SID preflight and providers", (): void => {
     })
 
     for (const command of ["set", "import-env"] as const) {
+        test(`Linux provider ${command} fails before reading input or writing`, async (): Promise<void> => {
+            const input = guardedInput()
+            const environment = guardedEnvironment("db", "SELECTED", {})
+            const harness = makeHarness({ platform: "linux", stdin: input.input, env: environment.env })
+            const args = ["--provider", "linux", "--kind", "db", "--key", "selected"]
+            if (command === "set") args.push("--stdin")
+            expectFailure(harness, await runCredentialsCli([command, ...args], harness.deps), ERROR_MESSAGES.unsupported)
+            expect(input.readCount).toBe(0)
+            expect(environment.reads.length).toBe(0)
+            expect(harness.identityCalls.length).toBe(0)
+            expectNoWrites(harness)
+        })
+
         test(`Linux native ${command} is unsupported before identity or input`, async (): Promise<void> => {
             const input = guardedInput()
             const environment = guardedEnvironment("db", "SELECTED", {})
@@ -472,7 +574,8 @@ describe("runCredentialsCli sanitized diagnostics", (): void => {
             Object.assign(error, { cause: { detail: value }, nativeCode: value })
             const fail = async (): Promise<never> => { throw error }
             const harness = makeHarness({ stdin: stdinJson({ connection: value }), writeWindowsProfile: fail, writePlaintextProfile: fail })
-            expectFailure(harness, await runCredentialsCli(windowsArgs("db", "selected", "set", provider), harness.deps), ERROR_MESSAGES[code], warnings(provider))
+            expectFailure(harness, await runCredentialsCli(windowsArgs("db", "selected", "set", provider), harness.deps),
+                provider === "plaintext" ? ERROR_MESSAGES[code] : SPLIT_UNKNOWN, warnings(provider))
             expect((provider === "plaintext" ? harness.plaintextCalls : harness.windowsCalls).length === 1).toBe(true)
             expect((provider === "plaintext" ? harness.windowsCalls : harness.plaintextCalls).length === 0).toBe(true)
             expectNoLeaks(harness, [value])
@@ -494,7 +597,7 @@ describe("runCredentialsCli sanitized diagnostics", (): void => {
             stdin: stdinJson({ connection: value }),
             writeWindowsProfile: async (): Promise<never> => { throw create(value) },
         })
-        expectFailure(harness, await runCredentialsCli(windowsArgs(), harness.deps), ERROR_MESSAGES.failed, [CONTEXT])
+        expectFailure(harness, await runCredentialsCli(windowsArgs(), harness.deps), SPLIT_UNKNOWN, [CONTEXT])
         expect(harness.windowsCalls.length === 1).toBe(true)
         expect(harness.plaintextCalls.length === 0).toBe(true)
         expectNoLeaks(harness, [value])

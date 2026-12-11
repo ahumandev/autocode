@@ -25,7 +25,7 @@ export type UiIssueCode =
     | "conflict" | "read-only" | "writer-unavailable" | "provider-unavailable"
     | "provider-locked" | "provider-denied" | "shadowed" | "unavailable"
     | "invalid" | "unsafe-location" | "missing" | "incomplete" | "too-large"
-    | "unsupported" | "failed" | "truncated"
+    | "unsupported" | "failed" | "truncated" | "partial-write" | "unknown-write" | "rolled-back"
 
 export interface UiIssue {
     readonly code: UiIssueCode
@@ -51,6 +51,9 @@ export function issueText(issue: UiIssue): string {
         case "incomplete": return "This item is incomplete."
         case "too-large": return "This item is too large."
         case "truncated": return "Credential listing is incomplete; some profiles may not be shown."
+        case "partial-write": return "Credential mutation may have partially completed. Refresh and verify the profile before retrying."
+        case "unknown-write": return "Credential mutation outcome is unknown. Refresh and verify both stores before retrying."
+        case "rolled-back": return "Credential write failed and the native change was rolled back. Refresh before retrying."
         case "unsupported": return "This operation is unsupported."
         case "failed": return "The operation failed."
         default: return "The operation failed."
@@ -114,7 +117,6 @@ export interface ScopeSettings {
     readonly syncMethod?: ValueView<SyncMethod>
     readonly distroCachePath?: ValueView<string>
     readonly distroExpire?: ValueView<string | number>
-    readonly skillsFreeze?: ValueView<boolean>
     readonly memoryDirectory?: ValueView<string>
     readonly credentialsProvider?: ValueView<ProviderPolicy>
     readonly externalDirectories?: ValueView<readonly DirectoryEntry[]>
@@ -150,7 +152,6 @@ export interface ScalarSettingValues {
     readonly syncMethod: SyncMethod
     readonly distroCachePath: string
     readonly distroExpire: string | number
-    readonly skillsFreeze: boolean
     readonly memoryDirectory: string
     readonly credentialsProvider: ProviderPolicy
 }
@@ -197,7 +198,7 @@ export type ProfileSummary = {
         readonly issues: readonly UiIssue[]
         readonly fields: Readonly<Record<ProfileField<K>, boolean>>
         readonly values?: K extends "ssh" ? Readonly<Partial<Record<"host" | "username" | "port" | "keyfile" | "agent", string>>>
-            : K extends "db" ? Readonly<Partial<Record<"connection" | "username", string>>> : never
+            : K extends "db" ? Readonly<Partial<Record<"username", string>>> : never
         readonly provider?: ResolvedProvider
         readonly revision?: string
     }

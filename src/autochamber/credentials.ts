@@ -1,8 +1,12 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto"
+import { win32 } from "node:path"
 import { types } from "node:util"
-import { loadAutocodeConfigDetails } from "../config"
+import { loadAutocodeConfigDetails, parseGlobalCredentialProfiles } from "../config"
+import { ConfigProfileWriteError, deleteConfigProfile, readConfigProfileRevision, setConfigProfile } from "../credentials/config-profile-writer"
+import { createLinuxSecretServiceWriter, LinuxProfilePartialError, LinuxProfilePreconditionError, type LinuxSecretServiceWriter } from "../credentials/linux"
 import { normalizeCredentialId } from "../credentials/lookup"
-import { createPlaintextCredentialProvider } from "../credentials/plaintext"
+import { createPlaintextCredentialProvider, MAX_PLAINTEXT_STORE_BYTES, readPlaintextCredentialStore, readSecureAutocodeConfig, resolvePlaintextCredentialStorePath } from "../credentials/plaintext"
+import type { CredentialConfigProfiles } from "../credentials/config-profiles"
 import { createPinnedWindowsPlaintextProvider, deletePinnedWindowsPlaintextProfile, deletePlaintextProfile, PlaintextProfilePreconditionError, writePinnedWindowsPlaintextProfile, writePlaintextProfile } from "../credentials/provision"
 import {
     CredentialError,
@@ -15,13 +19,19 @@ import {
 } from "../credentials/types"
 import { validateCredentialProfile } from "../credentials/validation"
 import { createWindowsProfileProvider, deleteGuardedWindowsProfile, getWindowsProfilePin, getWindowsProfileStamp, writeGuardedWindowsProfile, type WindowsProfilePin } from "../credentials/windows"
+import { readWindowsCredentialPair } from "../credentials/windows"
+import { readWindowsMetadata } from "../credentials/windows-runtime"
+import { runWindowsCredentialOperation } from "../credentials/windows-process"
+import { inventoryWindowsSplitProfiles, type WindowsSplitInventory } from "../credentials/windows-split-inventory"
+import { deleteGuardedWindowsSplitProfile, setGuardedWindowsSplitProfile, type WindowsSplitExpectedRevisions, type WindowsSplitProvisionResult } from "../credentials/windows-split-provision"
 import { detectDbAdapter, normalizeConnectionString } from "../utils/db-connection"
+import { resolveOpenCodePaths } from "../utils/paths"
 
 export type CredentialServiceProvider = "windows" | "linux" | "text"
 export type CredentialServiceErrorCode =
     | "invalid_request" | "confirmation_required" | "plaintext_confirmation_required"
     | "provider_not_allowed" | "provider_unavailable" | "duplicate_profile"
-    | "profile_not_found" | "profile_shadowed" | "stale_revision" | "profile_drift" | "write_failed"
+    | "profile_not_found" | "profile_shadowed" | "stale_revision" | "profile_drift" | "write_failed" | "partial_write" | "unknown_write" | "rolled_back"
 
 export type CredentialServiceResult<T> =
     | { ok: true; data: T }
@@ -34,7 +44,7 @@ export interface CredentialProfileSummary {
     readOnly: boolean
     unavailable: boolean
     configured: Record<string, boolean>
-    values?: Partial<Record<"host" | "username" | "port" | "keyfile" | "agent" | "connection", string>>
+    values?: Partial<Record<"host" | "username" | "port" | "keyfile" | "agent", string>>
     revision?: string
 }
 
@@ -92,6 +102,11 @@ export interface CredentialProfileServiceOptions {
     // Injected Windows writers must enforce the pin and raw-stamp precondition at the actual write.
     writeWindows?: (kind: CredentialKind, id: string, fields: Readonly<Record<string, string>>, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>
     deleteWindows?: (kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>
+    linuxWriter?: LinuxSecretServiceWriter
+    windowsSplitInventory?: (pin: Readonly<WindowsProfilePin>) => Promise<WindowsSplitInventory>
+    windowsSplitRead?: (kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expected: Readonly<WindowsSplitExpectedRevisions>) => Promise<CredentialReadResult>
+    windowsSplitSet?: (kind: CredentialKind, id: string, fields: Readonly<Record<string, string>>, pin: Readonly<WindowsProfilePin>, expected: Readonly<WindowsSplitExpectedRevisions>) => Promise<WindowsSplitProvisionResult>
+    windowsSplitDelete?: (kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expected: Readonly<WindowsSplitExpectedRevisions>) => Promise<WindowsSplitProvisionResult>
     // On Windows, plaintext writers must enforce the supplied pin at the actual write.
     writePlaintextAtomic?: (
         kind: CredentialKind, id: string, fields: Readonly<Record<string, string>>,
@@ -131,6 +146,9 @@ const MESSAGES: Readonly<Record<CredentialServiceErrorCode, string>> = {
     stale_revision: "Credential profile revision is stale.",
     profile_drift: "Credential profile cannot be safely updated.",
     write_failed: "Credential write failed.",
+    partial_write: "Credential mutation may have partially completed. Refresh and verify the profile before retrying.",
+    unknown_write: "Credential mutation outcome is unknown. Refresh and verify both stores before retrying.",
+    rolled_back: "Credential write failed and the native change was rolled back. Refresh before retrying.",
 }
 
 class ServiceFailure {
@@ -264,6 +282,9 @@ interface Inventory {
     verified: boolean
     provider?: CredentialProvider
     stamps: Map<string, string>
+    split?: Extract<WindowsSplitInventory, { status: "ok" }>
+    textConfig?: CredentialConfigProfiles
+    legacyText?: CredentialProvider
 }
 
 interface Snapshot {
@@ -272,6 +293,7 @@ interface Snapshot {
     pin?: Readonly<WindowsProfilePin>
     order: CredentialServiceProvider[]
     inventories: Record<CredentialServiceProvider, Inventory>
+    configRevision?: string
 }
 
 function emptyInventory(): Inventory {
@@ -290,9 +312,8 @@ export function createCredentialProfileService(options: CredentialProfileService
             if (!isCredentialProviderPolicy(policy)) fail("provider_unavailable")
             return policy
         }
-        const details = await loadAutocodeConfigDetails({ worktree: process.cwd(), directory: process.cwd() })
-        if (details.failure !== undefined || details.config === undefined
-            || details.candidates.some((candidate): boolean => candidate.roles.includes("global") && candidate.state === "unreadable")) {
+        const details = await loadAutocodeConfigDetails({})
+        if (details.failure !== undefined || details.config === undefined) {
             fail("provider_unavailable")
         }
         return details.config.credentials.provider
@@ -337,17 +358,51 @@ export function createCredentialProfileService(options: CredentialProfileService
         return fail("provider_unavailable")
     }
 
+    function splitWindows(): boolean {
+        return platform === "win32" && (options.windowsSplitInventory !== undefined
+            ? options.windowsSplitRead !== undefined && options.windowsSplitSet !== undefined && options.windowsSplitDelete !== undefined
+            : options.createProvider === undefined && process.platform === "win32")
+    }
+
     function writable(provider: CredentialServiceProvider): boolean {
-        if (provider === "linux") return false
-        if (provider === "text") return options.createProvider === undefined || options.writePlaintextAtomic !== undefined
-        return platform === "win32"
+        if (provider === "linux") return platform === "linux"
+            && (options.linuxWriter !== undefined || (options.createProvider === undefined && process.platform === "linux"))
+        if (provider === "text") return options.createProvider !== undefined ? options.writePlaintextAtomic !== undefined
+            : platform === process.platform
+        return splitWindows() || (platform === "win32" && options.createProvider !== undefined && options.writeWindows !== undefined)
     }
 
     function createDestination(current: Snapshot): CredentialServiceProvider | undefined {
         if (current.order.some((provider): boolean => !current.inventories[provider].verified
             || current.inventories[provider].unavailable)) return undefined
         return current.order.find((provider): boolean => writable(provider)
-            && (provider !== "windows" || options.createProvider === undefined || options.writeWindows !== undefined))
+            && (provider !== "windows" || splitWindows() || options.writeWindows !== undefined))
+    }
+
+    async function readPinnedWindowsTextConfig(pin: Readonly<WindowsProfilePin>, expected: string): Promise<CredentialConfigProfiles> {
+        const store = await resolvePlaintextCredentialStorePath({ expectedSid: pin.sid })
+        const path = win32.join(win32.dirname(win32.dirname(store)), "autocode.jsonc")
+        const result = await runWindowsCredentialOperation({
+            operation: "profile-config-read", path, authenticationId: pin.authenticationId,
+        }, { expectedSid: pin.sid })
+        if (result.status === "missing" && result.nativeCode === 2 && expected === "missing") return {}
+        if (result.status !== "ok" || typeof result.payload !== "string" || typeof result.stamp !== "string"
+            || !/^[0-9A-F]{64}$/.test(result.stamp) || result.stamp.toLowerCase() !== expected
+            || result.payload.length > Math.ceil(MAX_PLAINTEXT_STORE_BYTES / 3) * 4
+            || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(result.payload)) {
+            return fail("provider_unavailable")
+        }
+        const bytes = Buffer.from(result.payload, "base64")
+        try {
+            if (bytes.length > MAX_PLAINTEXT_STORE_BYTES || bytes.toString("base64") !== result.payload
+                || createHash("sha256").update(bytes).digest("hex").toUpperCase() !== result.stamp) fail("provider_unavailable")
+            const contents = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)
+            const profiles = parseGlobalCredentialProfiles(contents).text ?? {}
+            await identity()
+            return profiles
+        } finally {
+            bytes.fill(0)
+        }
     }
 
     async function snapshot(allowIdentityUnavailable: boolean = false): Promise<Snapshot> {
@@ -365,12 +420,59 @@ export function createCredentialProfileService(options: CredentialProfileService
         const inventories: Record<CredentialServiceProvider, Inventory> = {
             windows: emptyInventory(), linux: emptyInventory(), text: emptyInventory(),
         }
+        let configRevision: string | undefined
+        const configText = order.includes("text") && options.createProvider === undefined && writable("text")
+        if (configText) {
+            try {
+                if (platform === "win32" && pin === undefined) fail("provider_unavailable")
+                configRevision = await readConfigProfileRevision(pin)
+            } catch {}
+        }
         for (const name of order) {
             if (identityUnavailable) break
             const inventory = inventories[name]
             if ((name === "windows" && platform !== "win32") || (name === "linux" && platform !== "linux")) continue
             try {
-                const provider = await createProvider(name, sid, pin)
+                if (name === "windows" && splitWindows()) {
+                    if (pin === undefined) fail("provider_unavailable")
+                    const result = await (options.windowsSplitInventory ?? inventoryWindowsSplitProfiles)(pin)
+                    if (result.status !== "ok" || result.profiles.length > MAX_CANDIDATES
+                        || (result.configRevision !== "missing" && !/^[0-9a-f]{64}$/.test(result.configRevision))) fail("provider_unavailable")
+                    inventory.split = result
+                    for (const entry of result.profiles) {
+                        if (!KINDS.includes(entry.kind) || normalizeCredentialId(entry.kind, entry.id) !== entry.id
+                            || inventory.ids[entry.kind].has(entry.id)
+                            || !["complete", "incomplete", "legacy-conflict"].includes(entry.status)
+                            || (entry.nativeStamp !== "missing" && !/^[0-9A-F]{64}$/.test(entry.nativeStamp))
+                            || !Array.isArray(entry.fields) || new Set(entry.fields).size !== entry.fields.length
+                            || entry.fields.some((field): boolean => !FIELDS[entry.kind].includes(field))) fail("provider_unavailable")
+                        inventory.ids[entry.kind].add(entry.id)
+                        inventory.stamps.set(`${entry.kind}/${entry.id}`, entry.nativeStamp)
+                    }
+                    inventory.unavailable = false
+                    inventory.verified = true
+                    continue
+                }
+                let provider: CredentialProvider
+                if (name === "text" && platform === "win32" && options.createProvider === undefined) {
+                    if (pin === undefined || configRevision === undefined) fail("provider_unavailable")
+                    const configured = await readPinnedWindowsTextConfig(pin, configRevision)
+                    const legacy = await createPinnedWindowsPlaintextProvider(pin)
+                    if (legacy.enumerate === undefined) fail("provider_unavailable")
+                    inventory.textConfig = configured
+                    inventory.legacyText = legacy
+                    provider = {
+                        async read(kind, id): Promise<CredentialReadResult> {
+                            const profiles = configured[kind]
+                            return profiles !== undefined && Object.hasOwn(profiles, id)
+                                ? { status: "found", profile: profiles[id] } : legacy.read(kind, id)
+                        },
+                        async enumerate(kind): Promise<string[]> {
+                            const ids = await legacy.enumerate!(kind)
+                            return [...new Set([...Object.keys(configured[kind] ?? {}), ...ids])].sort()
+                        },
+                    }
+                } else provider = await createProvider(name, sid, pin)
                 if (provider.enumerate === undefined) continue
                 inventory.provider = provider
                 inventory.unavailable = false
@@ -389,6 +491,10 @@ export function createCredentialProfileService(options: CredentialProfileService
                 }
                 inventory.verified = !inventory.unavailable && (name !== "windows"
                     || options.createProvider === undefined || options.windowsInventoryComplete === true)
+                if (name === "text" && configText && (configRevision === undefined || await readConfigProfileRevision(pin) !== configRevision)) {
+                    inventory.verified = false
+                    inventory.unavailable = true
+                }
             } catch (error: unknown) {
                 if (!types.isProxy(error) && error instanceof CredentialError
                     && Object.getOwnPropertyDescriptor(error, "code")?.value === "too_large") inventory.truncated = true
@@ -396,11 +502,39 @@ export function createCredentialProfileService(options: CredentialProfileService
                 for (const kind of KINDS) inventory.ids[kind].clear()
             }
         }
-        return { policy, sid, pin, order, inventories }
+        if (inventories.windows.split !== undefined && configRevision !== undefined
+            && inventories.windows.split.configRevision !== configRevision) fail("stale_revision")
+        if ((inventories.windows.split !== undefined || configText) && await loadPolicy() !== policy) fail("stale_revision")
+        return { policy, sid, pin, order, inventories, configRevision }
+    }
+
+    async function readSplitWindows(
+        kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expected: Readonly<WindowsSplitExpectedRevisions>,
+    ): Promise<CredentialReadResult> {
+        if (await readConfigProfileRevision(pin) !== expected.configRevision) fail("stale_revision")
+        const metadata = await readWindowsMetadata(undefined, pin)
+        const pair = await readWindowsCredentialPair(kind, id, pin)
+        if (pair.status === "unavailable" || (pair.status === "found" ? pair.stamp : "missing") !== expected.nativeStamp
+            || await readConfigProfileRevision(pin) !== expected.configRevision) fail("stale_revision")
+        await identity()
+        return { status: "found", profile: { ...(metadata[kind]?.[id] ?? {}), ...(pair.status === "found" ? pair.pair : {}) } }
     }
 
     async function read(snapshotValue: Snapshot, provider: CredentialServiceProvider, kind: CredentialKind, id: string): Promise<Record<string, string> | undefined> {
         const inventory = snapshotValue.inventories[provider]
+        if (provider === "windows" && inventory.split !== undefined) {
+            const entry = inventory.split.profiles.find((item): boolean => item.kind === kind && item.id === id)
+            if (entry === undefined) return undefined
+            if (entry.status !== "complete" || snapshotValue.pin === undefined) fail("profile_drift")
+            const expected = { configRevision: inventory.split.configRevision, nativeStamp: entry.nativeStamp }
+            const result = options.windowsSplitRead
+                ? await options.windowsSplitRead(kind, id, snapshotValue.pin, expected)
+                : await readSplitWindows(kind, id, snapshotValue.pin, expected)
+            if (result.status !== "found") fail("profile_drift")
+            const fields = copyProfile(kind, result.profile)
+            if (JSON.stringify(Object.keys(fields).sort()) !== JSON.stringify([...entry.fields].sort())) fail("profile_drift")
+            return fields
+        }
         if (inventory.unavailable || inventory.provider === undefined) fail("provider_unavailable")
         let result: Awaited<ReturnType<CredentialProvider["read"]>>
         try {
@@ -426,13 +560,23 @@ export function createCredentialProfileService(options: CredentialProfileService
 
     function revision(snapshotValue: Snapshot, provider: CredentialServiceProvider, kind: CredentialKind, id: string, fields: Record<string, string>): string {
         const entries = Object.keys(fields).sort().map((field: string): [string, string] => [field, fields[field]])
-        return createHmac("sha256", key).update(JSON.stringify([kind, id, provider, snapshotValue.policy, snapshotValue.order, snapshotValue.sid ?? null, entries])).digest("base64url")
+        return createHmac("sha256", key).update(JSON.stringify([kind, id, provider, snapshotValue.policy, snapshotValue.order, snapshotValue.sid ?? null,
+            provider === "text" ? snapshotValue.configRevision ?? null : null,
+            provider === "windows" ? snapshotValue.inventories.windows.split?.configRevision ?? null : null,
+            provider === "windows" ? snapshotValue.inventories.windows.stamps.get(`${kind}/${id}`) ?? null : null,
+            snapshotValue.pin?.authenticationId ?? null, entries])).digest("base64url")
     }
 
     function sameRevision(left: string, right: string): boolean {
         const first = Buffer.from(left, "utf8")
         const second = Buffer.from(right, "utf8")
         return first.length === second.length && timingSafeEqual(first, second)
+    }
+
+    function requireWindowsStamp(snapshotValue: Snapshot, request: Request): void {
+        const inventory = snapshotValue.inventories.windows
+        if (request.provider === "windows" && inventory.split === undefined
+            && !inventory.stamps.has(`${request.kind}/${request.id}`)) fail("provider_unavailable")
     }
 
     function summary(snapshotValue: Snapshot, provider: CredentialServiceProvider, kind: CredentialKind, id: string, fields: Record<string, string>, unavailable: boolean): CredentialProfileSummary {
@@ -443,7 +587,7 @@ export function createCredentialProfileService(options: CredentialProfileService
         if (kind === "ssh" || kind === "db") {
             const values: NonNullable<CredentialProfileSummary["values"]> = {}
             const visible = kind === "ssh" ? ["host", "username", "port", "keyfile", "agent"] as const
-                : ["connection", "username"] as const
+                : ["username"] as const
             for (const field of visible) {
                 if (fields[field] !== undefined) values[field] = fields[field]
             }
@@ -459,6 +603,13 @@ export function createCredentialProfileService(options: CredentialProfileService
         let targetFields: Record<string, string> | undefined
         for (const provider of snapshotValue.order) {
             if (!snapshotValue.inventories[provider].verified) fail("provider_unavailable")
+            const entry = snapshotValue.inventories[provider].split?.profiles.find(
+                (item): boolean => item.kind === request.kind && item.id === request.id,
+            )
+            if (entry !== undefined && entry.status !== "complete") {
+                if (!update) fail("duplicate_profile")
+                fail(entry.status === "legacy-conflict" ? "profile_shadowed" : "profile_drift")
+            }
             const fields = await read(snapshotValue, provider, request.kind, request.id)
             if (fields !== undefined) {
                 selected ??= provider
@@ -470,6 +621,61 @@ export function createCredentialProfileService(options: CredentialProfileService
         if (update && selected !== request.provider) fail("profile_shadowed")
         if (targetFields !== undefined && !usableProfile(request.kind, targetFields)) fail("profile_drift")
         return targetFields
+    }
+
+    async function checkConfiguredText(current: Snapshot, request: Request, previous: Record<string, string>, deleting: boolean): Promise<void> {
+        const expected = current.configRevision
+        if (expected === undefined) fail("provider_unavailable")
+        let configured: unknown
+        const inventory = current.inventories.text
+        if (platform === "win32") {
+            if (current.pin === undefined || inventory.textConfig === undefined || inventory.legacyText === undefined) fail("provider_unavailable")
+            configured = inventory.textConfig[request.kind]?.[request.id]
+            const legacy = await inventory.legacyText.read(request.kind, request.id)
+            if (legacy.status !== "missing") fail(legacy.status === "found" ? "profile_shadowed" : "provider_unavailable")
+            await identity()
+        } else {
+            const file = await readSecureAutocodeConfig(resolveOpenCodePaths().globalAutocodeConfigPath)
+            if (file.status !== "found") fail("profile_drift")
+            configured = parseGlobalCredentialProfiles(file.contents).text?.[request.kind]?.[request.id]
+        }
+        if (await readConfigProfileRevision(current.pin) !== expected) fail("stale_revision")
+        if (configured === undefined || !sameRevision(
+            revision(current, "text", request.kind, request.id, previous),
+            revision(current, "text", request.kind, request.id, copyProfile(request.kind, configured)),
+        )) fail("profile_drift")
+        if (deleting && platform !== "win32") {
+            const legacy = await readPlaintextCredentialStore()
+            if (legacy.status === "found" && Object.hasOwn(legacy.store.profiles[request.kind] ?? {}, request.id)) fail("profile_shadowed")
+        }
+    }
+
+    function linuxWriter(): LinuxSecretServiceWriter {
+        return options.linuxWriter ?? createLinuxSecretServiceWriter()
+    }
+
+    function mutationFailure(error: unknown, update: boolean): never {
+        if (error instanceof ServiceFailure) throw error
+        if (error instanceof LinuxProfilePartialError) return fail("partial_write")
+        if (error instanceof LinuxProfilePreconditionError) return fail(update ? "stale_revision" : "duplicate_profile")
+        if (error instanceof ConfigProfileWriteError && error.reason === "changed") return fail("stale_revision")
+        if (error instanceof PlaintextProfilePreconditionError) {
+            return fail(error.reason === "drift" ? "profile_drift" : update ? "stale_revision" : "duplicate_profile")
+        }
+        return fail("write_failed")
+    }
+
+    function splitResult(result: WindowsSplitProvisionResult): void {
+        switch (result.status) {
+            case "written": return
+            case "stale": return fail("stale_revision")
+            case "legacy-conflict": return fail("profile_shadowed")
+            case "rolled-back": return fail("rolled_back")
+            case "partial": return fail("partial_write")
+            case "unknown": return fail("unknown_write")
+            case "failed": return fail("write_failed")
+            default: return fail("unknown_write")
+        }
     }
 
     async function list(): Promise<CredentialProfileList> {
@@ -492,9 +698,27 @@ export function createCredentialProfileService(options: CredentialProfileService
                         continue
                     }
                     try {
+                        const entry = current.inventories[provider].split?.profiles.find(
+                            (item): boolean => item.kind === kind && item.id === id,
+                        )
+                        if (entry !== undefined && entry.status !== "complete") {
+                            const configured: Record<string, boolean> = Object.create(null)
+                            for (const field of FIELDS[kind]) configured[field] = entry.fields.includes(field)
+                            profiles.push({ kind, id, provider, readOnly: true, unavailable: blocked, configured })
+                            break
+                        }
                         const fields = await read(current, provider, kind, id)
                         if (fields !== undefined) {
-                            profiles.push(summary(current, provider, kind, id, fields, blocked || !current.inventories[provider].verified))
+                            const row = summary(current, provider, kind, id, fields, blocked || !current.inventories[provider].verified)
+                            if (provider === "text" && options.createProvider === undefined && !row.readOnly) {
+                                try {
+                                    await checkConfiguredText(current, { kind, id, provider, fields: {}, confirmPlaintext: false }, fields, true)
+                                } catch {
+                                    row.readOnly = true
+                                    delete row.revision
+                                }
+                            }
+                            profiles.push(row)
                             break
                         }
                         blocked ||= !current.inventories[provider].verified
@@ -526,13 +750,13 @@ export function createCredentialProfileService(options: CredentialProfileService
             return fail("invalid_request")
         }
         if (request.provider === "text" && !request.confirmPlaintext) fail("plaintext_confirmation_required")
-        if (request.provider === "linux") fail("provider_not_allowed")
         const current = await snapshot()
         if (!current.order.includes(request.provider)) fail("provider_not_allowed")
         if (!writable(request.provider)) fail("provider_unavailable")
         if (!update && request.expectedPolicy !== undefined && request.expectedPolicy !== current.policy) fail("stale_revision")
         if (!update && createDestination(current) !== request.provider) fail("provider_unavailable")
         const previous = await target(current, request, update)
+        if (update) requireWindowsStamp(current, request)
         if (update && previous !== undefined && !sameRevision(request.revision ?? "", revision(current, request.provider, request.kind, request.id, previous))) {
             fail("stale_revision")
         }
@@ -552,14 +776,16 @@ export function createCredentialProfileService(options: CredentialProfileService
         if (!changed || !usableProfile(request.kind, fields)) fail("invalid_request")
         const rechecked = await snapshot()
         if (rechecked.policy !== current.policy || rechecked.sid !== current.sid
-            || rechecked.pin?.authenticationId !== current.pin?.authenticationId) fail("stale_revision")
+            || rechecked.pin?.authenticationId !== current.pin?.authenticationId
+            || rechecked.configRevision !== current.configRevision) fail("stale_revision")
         if (!update && createDestination(rechecked) !== request.provider) fail("stale_revision")
         const latest = await target(rechecked, request, update)
+        if (update) requireWindowsStamp(rechecked, request)
         if (update && (latest === undefined || previous === undefined
             || !sameRevision(revision(current, request.provider, request.kind, request.id, previous),
                 revision(rechecked, request.provider, request.kind, request.id, latest)))) fail("stale_revision")
         let expectedStamp = "missing"
-        if (request.provider === "windows" && update) {
+        if (request.provider === "windows" && update && rechecked.inventories.windows.split === undefined) {
             const key = `${request.kind}/${request.id}`
             const firstStamp = current.inventories.windows.stamps.get(key)
             const finalStamp = rechecked.inventories.windows.stamps.get(key)
@@ -570,12 +796,30 @@ export function createCredentialProfileService(options: CredentialProfileService
         try {
             if (request.provider === "windows") {
                 if (rechecked.pin === undefined) fail("provider_unavailable")
-                if (options.writeWindows !== undefined) {
+                const split = rechecked.inventories.windows.split
+                if (split !== undefined) {
+                    const stamp = split.profiles.find((entry): boolean => entry.kind === request.kind && entry.id === request.id)?.nativeStamp ?? "missing"
+                    const expected = { configRevision: split.configRevision, nativeStamp: stamp }
+                    const write = options.windowsSplitSet ?? setGuardedWindowsSplitProfile
+                    let result: WindowsSplitProvisionResult
+                    try { result = await write(request.kind, request.id, fields, rechecked.pin, expected) } catch { return fail("unknown_write") }
+                    splitResult(result)
+                } else if (options.writeWindows !== undefined) {
                     await options.writeWindows(request.kind, request.id, fields, rechecked.pin, expectedStamp)
                 } else {
                     if (options.createProvider !== undefined) fail("provider_unavailable")
                     await writeGuardedWindowsProfile(request.kind, request.id, fields as CredentialProfileInput<CredentialKind>, rechecked.pin, expectedStamp)
                 }
+            } else if (request.provider === "linux") {
+                const guard = latest === undefined
+                    ? { kind: request.kind, id: request.id, status: "missing" as const }
+                    : { kind: request.kind, id: request.id, status: "found" as const, profile: latest }
+                await linuxWriter().write(request.kind, request.id, fields, guard)
+            } else if (options.createProvider === undefined) {
+                if (rechecked.configRevision === undefined) fail("provider_unavailable")
+                if (latest !== undefined) await checkConfiguredText(rechecked, request, latest, false)
+                const outcome = await setConfigProfile({ provider: "text", kind: request.kind, id: request.id }, fields, rechecked.configRevision, rechecked.pin)
+                if (outcome.status === "drift") fail("partial_write")
             } else {
                 const expected: CredentialWritePrecondition = latest === undefined ? { status: "missing" } : { status: "found", profile: latest }
                 if (options.writePlaintextAtomic !== undefined) {
@@ -591,20 +835,20 @@ export function createCredentialProfileService(options: CredentialProfileService
                 }
             }
         } catch (error: unknown) {
-            if (error instanceof ServiceFailure) throw error
-            if (error instanceof PlaintextProfilePreconditionError) {
-                return fail(error.reason === "drift" ? "profile_drift" : update ? "stale_revision" : "duplicate_profile")
-            }
-            return fail("write_failed")
+            return mutationFailure(error, update)
         }
-        const verified = await snapshot()
-        if (verified.policy !== rechecked.policy || verified.sid !== rechecked.sid
-            || verified.pin?.authenticationId !== rechecked.pin?.authenticationId) fail("profile_drift")
-        const saved = await target(verified, request, true)
-        if (request.provider === "windows" && !verified.inventories.windows.stamps.has(`${request.kind}/${request.id}`)) fail("profile_drift")
-        if (saved === undefined || !sameRevision(revision(verified, request.provider, request.kind, request.id, fields),
-            revision(verified, request.provider, request.kind, request.id, saved))) fail("profile_drift")
-        return summary(verified, request.provider, request.kind, request.id, saved, false)
+        try {
+            const verified = await snapshot()
+            if (verified.policy !== rechecked.policy || verified.sid !== rechecked.sid
+                || verified.pin?.authenticationId !== rechecked.pin?.authenticationId) fail("partial_write")
+            const saved = await target(verified, request, true)
+            if (request.provider === "windows" && !verified.inventories.windows.stamps.has(`${request.kind}/${request.id}`)) fail("partial_write")
+            if (saved === undefined || !sameRevision(revision(verified, request.provider, request.kind, request.id, fields),
+                revision(verified, request.provider, request.kind, request.id, saved))) fail("partial_write")
+            return summary(verified, request.provider, request.kind, request.id, saved, false)
+        } catch {
+            return fail(rechecked.inventories.windows.split !== undefined && request.provider === "windows" ? "unknown_write" : "partial_write")
+        }
     }
 
     async function remove(input: unknown): Promise<{ deleted: true }> {
@@ -618,33 +862,56 @@ export function createCredentialProfileService(options: CredentialProfileService
             if (error instanceof ServiceFailure) throw error
             return fail("invalid_request")
         }
-        if (request.provider === "linux") fail("provider_not_allowed")
         const current = await snapshot()
         if (!writable(request.provider)) fail("provider_unavailable")
         const previous = await target(current, request, true)
+        requireWindowsStamp(current, request)
         if (previous === undefined || !sameRevision(request.revision ?? "", revision(current, request.provider, request.kind, request.id, previous))) {
             fail("stale_revision")
         }
         const rechecked = await snapshot()
         if (rechecked.policy !== current.policy || rechecked.sid !== current.sid
-            || rechecked.pin?.authenticationId !== current.pin?.authenticationId) fail("stale_revision")
+            || rechecked.pin?.authenticationId !== current.pin?.authenticationId
+            || rechecked.configRevision !== current.configRevision) fail("stale_revision")
         const latest = await target(rechecked, request, true)
+        requireWindowsStamp(rechecked, request)
         if (latest === undefined || !sameRevision(
             revision(current, request.provider, request.kind, request.id, previous),
             revision(rechecked, request.provider, request.kind, request.id, latest),
         )) fail("stale_revision")
         try {
             if (request.provider === "windows") {
-                const key = `${request.kind}/${request.id}`
-                const stamp = current.inventories.windows.stamps.get(key)
-                const finalStamp = rechecked.inventories.windows.stamps.get(key)
-                if (stamp === undefined || finalStamp === undefined || rechecked.pin === undefined) fail("provider_unavailable")
-                if (!sameRevision(stamp, finalStamp)) fail("stale_revision")
-                if (options.deleteWindows !== undefined) await options.deleteWindows(request.kind, request.id, rechecked.pin, stamp)
-                else {
-                    if (options.createProvider !== undefined) fail("provider_unavailable")
-                    await deleteGuardedWindowsProfile(request.kind, request.id, rechecked.pin, stamp)
+                const split = rechecked.inventories.windows.split
+                if (split !== undefined) {
+                    if (rechecked.pin === undefined) fail("provider_unavailable")
+                    const entry = split.profiles.find((item): boolean => item.kind === request.kind && item.id === request.id)
+                    if (entry === undefined || entry.status !== "complete") fail("profile_drift")
+                    const remove = options.windowsSplitDelete ?? deleteGuardedWindowsSplitProfile
+                    let result: WindowsSplitProvisionResult
+                    try {
+                        result = await remove(request.kind, request.id, rechecked.pin,
+                            { configRevision: split.configRevision, nativeStamp: entry.nativeStamp })
+                    } catch { return fail("unknown_write") }
+                    splitResult(result)
+                } else {
+                    const key = `${request.kind}/${request.id}`
+                    const stamp = current.inventories.windows.stamps.get(key)
+                    const finalStamp = rechecked.inventories.windows.stamps.get(key)
+                    if (stamp === undefined || finalStamp === undefined || rechecked.pin === undefined) fail("provider_unavailable")
+                    if (!sameRevision(stamp, finalStamp)) fail("stale_revision")
+                    if (options.deleteWindows !== undefined) await options.deleteWindows(request.kind, request.id, rechecked.pin, stamp)
+                    else {
+                        if (options.createProvider !== undefined) fail("provider_unavailable")
+                        await deleteGuardedWindowsProfile(request.kind, request.id, rechecked.pin, stamp)
+                    }
                 }
+            } else if (request.provider === "linux") {
+                await linuxWriter().delete(request.kind, request.id, { kind: request.kind, id: request.id, status: "found", profile: latest })
+            } else if (options.createProvider === undefined) {
+                if (rechecked.configRevision === undefined) fail("provider_unavailable")
+                await checkConfiguredText(rechecked, request, latest, true)
+                const outcome = await deleteConfigProfile({ provider: "text", kind: request.kind, id: request.id }, rechecked.configRevision, rechecked.pin)
+                if (outcome.status === "drift") fail("partial_write")
             } else {
                 const expected: CredentialWritePrecondition = { status: "found", profile: latest }
                 if (options.deletePlaintextAtomic !== undefined) {
@@ -661,14 +928,16 @@ export function createCredentialProfileService(options: CredentialProfileService
                 }
             }
         } catch (error: unknown) {
-            if (error instanceof ServiceFailure) throw error
-            if (error instanceof PlaintextProfilePreconditionError) return fail(error.reason === "drift" ? "profile_drift" : "stale_revision")
-            return fail("write_failed")
+            return mutationFailure(error, true)
         }
-        const verified = await snapshot()
-        if (verified.policy !== rechecked.policy || verified.sid !== rechecked.sid
-            || verified.pin?.authenticationId !== rechecked.pin?.authenticationId
-            || await read(verified, request.provider, request.kind, request.id) !== undefined) fail("profile_drift")
+        try {
+            const verified = await snapshot()
+            if (verified.policy !== rechecked.policy || verified.sid !== rechecked.sid
+                || verified.pin?.authenticationId !== rechecked.pin?.authenticationId
+                || await read(verified, request.provider, request.kind, request.id) !== undefined) fail("partial_write")
+        } catch {
+            return fail(rechecked.inventories.windows.split !== undefined && request.provider === "windows" ? "unknown_write" : "partial_write")
+        }
         return { deleted: true }
     }
 

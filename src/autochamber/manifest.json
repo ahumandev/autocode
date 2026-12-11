@@ -7,7 +7,7 @@
       "panel": {
         "id": "autochamber",
         "name": "AutoChamber",
-        "icon": "robot-2",
+        "icon": "icon.svg",
         "entry": "panel/index.html"
       },
       "service": {

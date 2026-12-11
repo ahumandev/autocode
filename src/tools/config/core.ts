@@ -1,4 +1,5 @@
 import { createRetryResponse } from "@/utils/tools"
+import { redactCredentialConfig } from "@/credentials/config-profiles"
 import { jsonParser } from "./json"
 import { yamlParser } from "./yaml"
 import { iniParser } from "./ini"
@@ -457,6 +458,7 @@ type ConfigReadArgs = {
 
 type ConfigEditArgs = {
     file_path: string
+    ssh_key?: string
     current_key?: ConfigKeyPath
     new_key?: ConfigKeyPath
     content?: unknown
@@ -475,15 +477,15 @@ async function configReadFlow(adapter: ConfigAdapter, args: ConfigReadArgs): Pro
     let raw: string
     try {
         raw = await adapter.read(target.value)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Ensure the file exists and is readable.")
+    } catch {
+        return createRetryResponse(failedAction, new Error("Configuration unavailable"), "Ensure the file exists and is readable.")
     }
     const parser = getParser(target.value.mode)
     let value: unknown
     try {
-        value = parser.parse(raw)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Fix the file syntax and retry.")
+        value = redactCredentialConfig(parser.parse(raw))
+    } catch {
+        return createRetryResponse(failedAction, new Error("Invalid configuration syntax"), "Fix the file syntax and retry.")
     }
     const keyPath = parseKeyPath(args.key_path)
     if (keyPath !== null) {
@@ -536,8 +538,9 @@ async function configEditFlow(adapter: ConfigAdapter, args: ConfigEditArgs): Pro
     let raw: string
     try {
         raw = await adapter.read(target.value)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Ensure the file exists and is readable.")
+    } catch {
+        const message = typeof args.ssh_key === "string" ? "SSH operation failed" : "Configuration unavailable"
+        return createRetryResponse(failedAction, new Error(message), "Ensure the file exists and is readable.")
     }
     const writeOptions: WriteOptions = {
         currentKey: parseKeyPath(args.current_key),
@@ -551,15 +554,15 @@ async function configEditFlow(adapter: ConfigAdapter, args: ConfigEditArgs): Pro
         let jsView: unknown
         try {
             jsView = editor.toJS()
-        } catch (error) {
-            return createRetryResponse(failedAction, error, "Fix the file syntax and retry.")
+        } catch {
+            return createRetryResponse(failedAction, new Error("Invalid configuration syntax"), "Fix the file syntax and retry.")
         }
         const decision = decideEdit(jsView, writeOptions, failedAction)
         if (!decision.ok) return decision.response
         try {
             editor.apply(decision.value)
-        } catch (error) {
-            return createRetryResponse(failedAction, error, "Failed to apply edit to document.")
+        } catch {
+            return createRetryResponse(failedAction, new Error("Invalid configuration edit"), "Failed to apply edit to document.")
         }
         const newRaw = editor.toString()
         await adapter.write(target.value, newRaw)
@@ -574,8 +577,8 @@ async function configEditFlow(adapter: ConfigAdapter, args: ConfigEditArgs): Pro
     let value: unknown
     try {
         value = parser.parse(raw)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Fix the file syntax and retry.")
+    } catch {
+        return createRetryResponse(failedAction, new Error("Invalid configuration syntax"), "Fix the file syntax and retry.")
     }
     const result = configEdit(value, writeOptions, failedAction)
     if (!result.ok) return result.response
@@ -596,15 +599,15 @@ async function configRemoveFlow(adapter: ConfigAdapter, args: ConfigRemoveArgs):
     let raw: string
     try {
         raw = await adapter.read(target.value)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Ensure the file exists and is readable.")
+    } catch {
+        return createRetryResponse(failedAction, new Error("Configuration unavailable"), "Ensure the file exists and is readable.")
     }
     const parser = getParser(target.value.mode)
     let value: unknown
     try {
         value = parser.parse(raw)
-    } catch (error) {
-        return createRetryResponse(failedAction, error, "Fix the file syntax and retry.")
+    } catch {
+        return createRetryResponse(failedAction, new Error("Invalid configuration syntax"), "Fix the file syntax and retry.")
     }
     const keyPath = parseKeyPath(args.key_path)
     if (keyPath === null) {
@@ -617,7 +620,8 @@ async function configRemoveFlow(adapter: ConfigAdapter, args: ConfigRemoveArgs):
     return JSON.stringify({
         file_path: args.file_path,
         removed: result.value.removed,
-        parent_now: result.value.parentNow
+        parent_now: (keyPath[0] === "autocode" && keyPath[1] === "credentials") || keyPath[0] === "credentials"
+            ? null : result.value.parentNow
     })
 }
 

@@ -5,6 +5,8 @@ import { posix, win32 } from "node:path"
 import { TextDecoder, types } from "node:util"
 import { normalizeEnvKey } from "../utils/envkey"
 import { resolveOpenCodePaths } from "../utils/paths"
+import { inspectCredentialProfilePresence, parseGlobalCredentialProfiles } from "../config"
+import type { CredentialConfigProfiles } from "./config-profiles"
 import {
     CredentialError,
     type CredentialErrorCode,
@@ -386,28 +388,42 @@ async function readPrivatePosixFile(storePath: string): Promise<SecureWindowsFil
             throw new CredentialError("too_large")
         }
         const bytes = Buffer.alloc(MAX_PLAINTEXT_STORE_BYTES + 1)
-        let length = 0
-        while (length < bytes.length) {
-            const result = await file.read(bytes, length, bytes.length - length, length)
-            if (result.bytesRead === 0) {
-                break
-            }
-            length += result.bytesRead
-        }
-        if (length > MAX_PLAINTEXT_STORE_BYTES) {
-            throw new CredentialError("too_large")
-        }
-        const after = await inspectPrivatePosixFile(storePath, uid)
-        if (after === undefined || after.dev !== opened.dev || after.ino !== opened.ino) {
-            throw new CredentialError("denied")
-        }
         try {
-            return { status: "found", contents: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length)) }
-        } catch {
-            throw new CredentialError("invalid")
+            let length = 0
+            while (length < bytes.length) {
+                const result = await file.read(bytes, length, bytes.length - length, length)
+                if (result.bytesRead === 0) {
+                    break
+                }
+                length += result.bytesRead
+            }
+            if (length > MAX_PLAINTEXT_STORE_BYTES) {
+                throw new CredentialError("too_large")
+            }
+            const after = await inspectPrivatePosixFile(storePath, uid)
+            if (after === undefined || after.dev !== opened.dev || after.ino !== opened.ino) {
+                throw new CredentialError("denied")
+            }
+            try {
+                return { status: "found", contents: new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length)) }
+            } catch {
+                throw new CredentialError("invalid")
+            }
+        } finally {
+            bytes.fill(0)
         }
     } finally {
         await file.close()
+    }
+}
+
+export async function readSecureAutocodeConfig(configPath: string): Promise<SecureWindowsFileReadResult> {
+    try {
+        return process.platform === "win32"
+            ? await readSecureWindowsFile(configPath, MAX_PLAINTEXT_STORE_BYTES)
+            : await readPrivatePosixFile(configPath)
+    } catch (error: unknown) {
+        throw sanitizePlaintextError(error)
     }
 }
 
@@ -435,12 +451,61 @@ export async function readPlaintextCredentialStore(options?: PlaintextCredential
     }
 }
 
+async function readConfiguredTextProfiles(options?: PlaintextCredentialOptions): Promise<CredentialConfigProfiles> {
+    const settings = readOptions(options)
+    const storePath = await resolvePlaintextCredentialStorePath(settings)
+    const configPath = path.join(path.dirname(path.dirname(storePath)), "autocode.jsonc")
+    try {
+        const file = await open(configPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+        try {
+            const metadata = await file.stat()
+            if (!metadata.isFile()) throw new CredentialError("denied")
+            if (metadata.size > MAX_PLAINTEXT_STORE_BYTES) throw new CredentialError("too_large")
+            const bytes = Buffer.alloc(MAX_PLAINTEXT_STORE_BYTES + 1)
+            try {
+                let length = 0
+                while (length < bytes.length) {
+                    const result = await file.read(bytes, length, bytes.length - length, length)
+                    if (result.bytesRead === 0) break
+                    length += result.bytesRead
+                }
+                if (length > MAX_PLAINTEXT_STORE_BYTES) throw new CredentialError("too_large")
+                const probe = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length))
+                const presence = inspectCredentialProfilePresence(probe)
+                if (presence === "invalid") throw new CredentialError("invalid")
+                if (presence === "absent") return {}
+            } finally {
+                bytes.fill(0)
+            }
+        } finally {
+            await file.close()
+        }
+    } catch (error: unknown) {
+        if (readErrorCode(error) === "ENOENT") return {}
+        throw sanitizePlaintextError(error)
+    }
+    const secure = process.platform === "win32"
+        ? await readSecureWindowsFile(configPath, MAX_PLAINTEXT_STORE_BYTES, { expectedSid: settings.expectedSid })
+        : await readPrivatePosixFile(configPath)
+    if (secure.status === "missing") return {}
+    try {
+        return parseGlobalCredentialProfiles(secure.contents).text ?? {}
+    } catch {
+        throw new CredentialError("invalid")
+    }
+}
+
 export function createPlaintextCredentialProvider(options?: PlaintextCredentialOptions): CredentialProvider {
     return {
         async read(kind: CredentialKind, normalizedId: string): Promise<CredentialReadResult> {
             try {
                 assertCredentialKind(kind)
                 assertNormalizedCredentialId(kind, normalizedId)
+                const configured = (await readConfiguredTextProfiles(options))[kind]
+                // Configured profiles replace legacy profiles whole, even when incomplete.
+                if (configured !== undefined && Object.hasOwn(configured, normalizedId)) {
+                    return { status: "found", profile: configured[normalizedId] }
+                }
                 const result = await readPlaintextCredentialStore(options)
                 if (result.status === "missing" || !Object.hasOwn(result.store.profiles, kind)) {
                     return { status: "missing" }
@@ -457,11 +522,12 @@ export function createPlaintextCredentialProvider(options?: PlaintextCredentialO
         async enumerate(kind: CredentialKind): Promise<string[]> {
             try {
                 assertCredentialKind(kind)
+                const configured = (await readConfiguredTextProfiles(options))[kind]
                 const result = await readPlaintextCredentialStore(options)
                 if (result.status === "missing" || !Object.hasOwn(result.store.profiles, kind)) {
-                    return []
+                    return Object.keys(configured ?? {})
                 }
-                return Object.keys(result.store.profiles[kind] ?? {})
+                return [...new Set([...Object.keys(configured ?? {}), ...Object.keys(result.store.profiles[kind] ?? {})])].sort()
             } catch (error: unknown) {
                 throw sanitizePlaintextError(error, "invalid")
             }

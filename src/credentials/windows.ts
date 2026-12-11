@@ -23,6 +23,16 @@ export interface WindowsProfilePin {
     readonly authenticationId: string
 }
 
+export interface WindowsCredentialPair {
+    readonly username?: string
+    readonly password?: string
+}
+
+export type WindowsCredentialPairReadResult =
+    | { status: "found"; pair: WindowsCredentialPair; stamp: string }
+    | { status: "missing" }
+    | { status: "unavailable" }
+
 const profileStamps = new WeakMap<CredentialReadResult, string>()
 
 export function getWindowsProfileStamp(result: CredentialReadResult): string | undefined {
@@ -48,6 +58,72 @@ function buildWindowsCredentialTarget(kind: CredentialKind, id: string): string 
     return target
 }
 
+function buildWindowsPairTarget(kind: CredentialKind, id: string): string {
+    return buildWindowsCredentialTarget(kind, id).replace("AutoCode/v1/", "AutoCode/v2/")
+}
+
+// Pair records use a separate namespace; legacy v1 profiles remain readable through existing providers.
+export async function readWindowsCredentialPair(
+    kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>,
+): Promise<WindowsCredentialPairReadResult> {
+    const response = await runWindowsCredentialOperation({
+        operation: "profile-pair-read", target: buildWindowsPairTarget(kind, id), authenticationId: pin.authenticationId,
+    }, { expectedSid: pin.sid })
+    if (response.status === "missing" || response.status === "unavailable") {
+        if (response.status === "missing" && response.nativeCode !== 1168) throw new CredentialError("failed")
+        return { status: response.status }
+    }
+    const success = requireSuccessfulResponse(response)
+    if ((success.username === undefined && success.password === undefined)
+        || (success.username !== undefined && typeof success.username !== "string")
+        || (success.password !== undefined && typeof success.password !== "string")
+        || typeof success.stamp !== "string" || /^[0-9A-F]{64}$/.exec(success.stamp)?.[0] !== success.stamp) {
+        throw new CredentialError("failed")
+    }
+    const pair: WindowsCredentialPair = {
+        ...(success.username === undefined ? {} : { username: success.username }),
+        ...(success.password === undefined ? {} : { password: success.password }),
+    }
+    const result = { status: "found", pair } as Extract<WindowsCredentialPairReadResult, { status: "found" }>
+    Object.defineProperty(result, "stamp", { value: success.stamp, enumerable: false })
+    return result
+}
+
+export async function enumerateWindowsCredentialPairs(kind: CredentialKind, pin: Readonly<WindowsProfilePin>): Promise<string[]> {
+    const response = requireSuccessfulResponse(await runWindowsCredentialOperation({
+        operation: "profile-pair-enumerate", kind, authenticationId: pin.authenticationId,
+    }, { expectedSid: pin.sid }))
+    if (!Array.isArray(response.ids)) throw new CredentialError("failed")
+    return response.ids
+}
+
+// The stamp is a non-atomic preflight guard, not a compare-and-swap guarantee.
+export async function writeGuardedWindowsCredentialPair(
+    kind: CredentialKind, id: string, pair: Readonly<WindowsCredentialPair>, pin: Readonly<WindowsProfilePin>, expectedStamp: string,
+): Promise<void> {
+    if (expectedStamp !== "missing" && /^[0-9A-F]{64}$/.exec(expectedStamp)?.[0] !== expectedStamp) {
+        throw new CredentialError("invalid")
+    }
+    const response = await runWindowsCredentialOperation({
+        operation: "profile-pair-write", target: buildWindowsPairTarget(kind, id),
+        ...(pair.username === undefined ? {} : { username: pair.username }),
+        ...(pair.password === undefined ? {} : { password: pair.password }),
+        authenticationId: pin.authenticationId, expectedStamp,
+    }, { expectedSid: pin.sid })
+    requireSuccessfulResponse(response)
+}
+
+export async function deleteGuardedWindowsCredentialPair(
+    kind: CredentialKind, id: string, pin: Readonly<WindowsProfilePin>, expectedStamp: string,
+): Promise<void> {
+    if (/^[0-9A-F]{64}$/.exec(expectedStamp)?.[0] !== expectedStamp) throw new CredentialError("invalid")
+    const response = await runWindowsCredentialOperation({
+        operation: "profile-pair-delete", target: buildWindowsPairTarget(kind, id),
+        authenticationId: pin.authenticationId, expectedStamp,
+    }, { expectedSid: pin.sid })
+    requireSuccessfulResponse(response)
+}
+
 function requireSuccessfulResponse(
     response: WindowsCredentialResponse,
 ): Extract<WindowsCredentialResponse, { status: "ok" }> {
@@ -67,6 +143,26 @@ export function createWindowsCredentialProvider(options?: WindowsCredentialProce
 export function createWindowsProfileProvider(pin: WindowsProfilePin): CredentialProvider {
     const snapshot: WindowsProfilePin = { sid: pin.sid, authenticationId: pin.authenticationId }
     return createProvider({ expectedSid: snapshot.sid }, true, snapshot)
+}
+
+export function createWindowsRuntimeLegacyProvider(pin: WindowsProfilePin): CredentialProvider {
+    const snapshot = { sid: pin.sid, authenticationId: pin.authenticationId }
+    const inventory = createWindowsProfileProvider(snapshot)
+    return {
+        async read(kind: CredentialKind, id: string): Promise<CredentialReadResult> {
+            const response = await runWindowsCredentialOperation({
+                operation: "profile-raw-read", target: buildWindowsCredentialTarget(kind, id), authenticationId: snapshot.authenticationId,
+            }, { expectedSid: snapshot.sid })
+            if (response.status === "missing" || response.status === "unavailable") {
+                if (response.status === "missing" && response.nativeCode !== 1168) throw new CredentialError("failed")
+                return { status: response.status }
+            }
+            const success = requireSuccessfulResponse(response)
+            if (typeof success.payload !== "string") throw new CredentialError("failed")
+            return { status: "found", profile: parseCredentialEnvelope(kind, success.payload, WINDOWS_CREDENTIAL_MAX_BYTES) }
+        },
+        enumerate: inventory.enumerate,
+    }
 }
 
 function createProvider(options: WindowsCredentialProcessOptions | undefined, strictInventory: boolean, pin?: WindowsProfilePin): CredentialProvider {

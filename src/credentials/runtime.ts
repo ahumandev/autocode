@@ -8,7 +8,7 @@ import {
     type CredentialReadResult,
     type CredentialResolver,
 } from "./types"
-import { createWindowsCredentialProvider } from "./windows"
+import { createWindowsRuntimeProvider } from "./windows-runtime"
 
 export interface RuntimeCredentialResolverOptions {
     provider?: "auto" | CredentialProviderName
@@ -21,7 +21,7 @@ export function createRuntimeCredentialResolver(options?: RuntimeCredentialResol
         text: createPlaintextCredentialProvider({ globalConfigRoot: options?.globalConfigRoot }),
     }
     if (process.platform === "win32") {
-        providers.windows = createWindowsCredentialProvider()
+        providers.windows = createWindowsRuntimeProvider(options?.globalConfigRoot)
     } else if (process.platform === "linux") {
         let linuxProvider: Promise<CredentialProvider> | undefined
         providers.linux = {

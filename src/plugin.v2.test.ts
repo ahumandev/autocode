@@ -163,7 +163,7 @@ function createRegistration(): Registration {
     return { async dispose(): Promise<void> {} }
 }
 
-test.each([false, true])("V2 bundled skill lookup is read-only without legacy memory access (freeze=%s)", async (freeze): Promise<void> => {
+test("V2 bundled skill lookup is read-only without legacy memory access", async (): Promise<void> => {
     const root = await mkdtemp(join(tmpdir(), "autocode-v2-static-skills-"))
     const worktree = join(root, "worktree")
     const userSkillPath = join(root, ".agents", "skills", "user", "SKILL.md")
@@ -187,7 +187,7 @@ test.each([false, true])("V2 bundled skill lookup is read-only without legacy me
     try {
         await mkdir(join(worktree, ".opencode"), { recursive: true })
         await mkdir(join(userSkillPath, ".."), { recursive: true })
-        await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: { freeze } } }))
+        await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({ autocode: { skills: {} } }))
         await writeFile(userSkillPath, canary)
         const canaryMtime = (await stat(userSkillPath)).mtimeMs
         process.env.HOME = root
@@ -254,7 +254,7 @@ test.each([false, true])("V2 bundled skill lookup is read-only without legacy me
         if (!skillTool) throw new Error("V2 skill tool unavailable")
         expect(skillGuard).toHaveBeenCalled()
         const result = await skillTool.execute({ name: bundledSkill.name }, {
-            sessionID: Session.ID.make(`ses_static_${freeze}`),
+            sessionID: Session.ID.make("ses_static"),
             messageID: SessionMessage.ID.make("msg_static"),
             agent: Agent.ID.make("execute-code"),
             signal: new AbortController().signal,
@@ -327,7 +327,6 @@ test.each(["linux", "win32"])("V2 setup honors native registration contracts and
     await mkdir(join(userSkillPath, ".."), { recursive: true })
     await writeFile(join(worktree, ".opencode", "autocode.jsonc"), JSON.stringify({
         autocode: {
-            skills: { freeze: platform === "win32" },
             memory: { directory: "configured-memory" },
             tiers: {
                 smart: { model: "openai/smart#default", variant: "high" },

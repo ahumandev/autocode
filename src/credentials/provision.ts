@@ -59,7 +59,7 @@ function readErrorCode(error: unknown): unknown {
     return undefined
 }
 
-function sanitizeProvisionError(error: unknown): CredentialError {
+export function sanitizeProvisionError(error: unknown): CredentialError {
     try {
         const code = readErrorCode(error)
         if (typeof error === "object" && error !== null && !types.isProxy(error) && error instanceof CredentialError) {
@@ -194,7 +194,7 @@ function checkPlaintextGuard(kind: CredentialKind, id: string, profiles: Record<
     if (record !== guard.record) throw new PlaintextProfilePreconditionError("changed")
 }
 
-async function withProvisionGate(storePath: string, operation: () => Promise<void>): Promise<void> {
+export async function withProvisionGate(storePath: string, operation: () => Promise<void>): Promise<void> {
     const key = process.platform === "win32" ? storePath.toLowerCase() : storePath
     const previous = provisionGates.get(key) ?? Promise.resolve()
     let release: () => void = (): void => {}
@@ -213,7 +213,7 @@ async function withProvisionGate(storePath: string, operation: () => Promise<voi
     }
 }
 
-async function acquireProvisionLock(lockPath: string): Promise<FileHandle> {
+export async function acquireProvisionLock(lockPath: string): Promise<FileHandle> {
     const deadline = performance.now() + LOCK_WAIT_MS
     let backoff = INITIAL_LOCK_BACKOFF_MS
     for (;;) {
@@ -234,7 +234,7 @@ async function acquireProvisionLock(lockPath: string): Promise<FileHandle> {
     }
 }
 
-async function releaseOwnedFile(filePath: string, file: FileHandle): Promise<void> {
+export async function releaseOwnedFile(filePath: string, file: FileHandle): Promise<void> {
     let failure: CredentialError | undefined
     try {
         const owned = await file.stat({ bigint: true })
@@ -369,7 +369,7 @@ function sameGuardedFile(left: BigIntStats, right: BigIntStats): boolean {
         && left.uid === right.uid && left.mode === right.mode && left.nlink === right.nlink
 }
 
-async function readGuardedPosixFile(storePath: string): Promise<SecureWindowsFileReadResult> {
+export async function readGuardedPosixFile(storePath: string): Promise<SecureWindowsFileReadResult> {
     if (typeof process.getuid !== "function") throw new CredentialError("unsupported")
     const uid = process.getuid()
     const before = await inspectGuardedPosixFile(storePath, uid)

@@ -1,14 +1,15 @@
 import { Buffer } from "node:buffer"
 import { createHmac, randomBytes } from "node:crypto"
-import { closeSync, constants, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { closeSync, constants, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, isAbsolute, join, parse as parsePath, relative, resolve, sep } from "node:path"
 import { types } from "node:util"
 import { getNodeValue, parseTree, type Node, type ParseError } from "jsonc-parser/lib/esm/main.js"
 import {
     DEFAULT_CREDENTIAL_PROVIDER,
-    DEFAULT_SKILLS,
     enumerateAutocodeConfigCandidates,
+    inspectCredentialProfilePresence,
     loadAutocodeConfigDetails,
+    settingsRevision,
     validateGlobalCredentialDocument,
     type AutocodeConfigCandidate,
     type AutocodeConfigCandidateDetail,
@@ -19,12 +20,16 @@ import {
     type SandboxSyncMethod,
     type PermissionAction,
 } from "../config"
+export { settingsRevision } from "../config"
 import { isCredentialProviderPolicy, type CredentialPolicy } from "../credentials/types"
+import { readSecureAutocodeConfig } from "../credentials/plaintext"
 import { createJsoncDocumentEditor, findUniqueJsoncNode, removeJsoncNodePreservingComments } from "../tools/config/json"
 import { DEFAULT_MEMORY_DIRECTORY } from "../utils/memory_directory"
 import { DEFAULT_SANDBOX_COPY_EXPIRY_MS, DEFAULT_SANDBOX_SYNC_METHOD, defaultSandboxExpiry, sandboxCachePathDefaultHint } from "../utils/sandbox_defaults"
 
 export type SettingsContext = AutocodeConfigContext
+const defaultSettingsFs = { closeSync, constants, existsSync, fchmodSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+export type SettingsFileSystem = typeof defaultSettingsFs
 export type SettingsScalar = string | number | boolean
 export type SettingsErrorCode = "invalid_request" | "invalid_config" | "conflict" | "io_error"
 
@@ -94,7 +99,6 @@ export type SettingsSnapshot = {
     scopes: SettingsScope[]
     defaults?: {
         syncMethod?: SandboxSyncMethod
-        skillsFreeze?: boolean
         memoryDirectory?: string
         credentialsProvider?: CredentialPolicy["provider"]
         distroCachePathHint?: string
@@ -138,14 +142,6 @@ export function settingsScopeId(file: string): string {
     return createHmac("sha256", SECRET).update("scope\0").update(normalizedFile(file)).digest("base64url")
 }
 
-export function settingsRevision(file: string, bytes: Uint8Array | null): string {
-    const hash = createHmac("sha256", SECRET).update("revision\0")
-        .update(JSON.stringify(normalizedFile(file))).update("\0")
-    if (bytes === null) hash.update("missing")
-    else hash.update("present\0").update(bytes)
-    return hash.digest("base64url")
-}
-
 function record(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value)
 }
@@ -179,7 +175,11 @@ function samePath(left: readonly (string | number)[], right: readonly (string | 
 }
 
 function rawValues(candidate: AutocodeConfigCandidateDetail): SettingsValue[] {
-    if (candidate.state === "missing" || candidate.state === "unreadable") return []
+    if (candidate.state === "missing") return []
+    if (candidate.state === "unreadable") {
+        return candidate.validity === "valid" && candidate.credentialProvider
+            ? [{ path: ["autocode", "credentials", "provider"], value: candidate.credentialProvider }] : []
+    }
     const root = "document" in candidate ? candidate.document : undefined
     const ac = property(root, "autocode")
     const values: SettingsValue[] = []
@@ -216,15 +216,15 @@ function rawValues(candidate: AutocodeConfigCandidateDetail): SettingsValue[] {
     if (typeof expire === "string" || (typeof expire === "number" && Number.isFinite(expire))) {
         add(["autocode", "sandbox", "distro", "expire"], expire)
     }
-    const freeze = property(property(ac, "skills"), "freeze")
-    if (typeof freeze === "boolean") add(["autocode", "skills", "freeze"], freeze)
     const directory = property(property(ac, "memory"), "directory")
     if (typeof directory === "string" && directory.trim()) add(["autocode", "memory", "directory"], directory)
     if (candidate.roles.includes("global")) {
         try {
             validateGlobalCredentialDocument(root)
-            const provider = property(property(root, "credentials"), "provider")
-            if (isCredentialProviderPolicy(provider)) add(["credentials", "provider"], provider)
+            const credentials = record(ac) && Object.hasOwn(ac, "credentials")
+                ? ac.credentials : property(root, "credentials")
+            const provider = property(credentials, "provider")
+            if (isCredentialProviderPolicy(provider)) add(["autocode", "credentials", "provider"], provider)
         } catch {
             // Invalid credential documents must not expose their contents.
         }
@@ -250,7 +250,6 @@ function scopeProjection(candidate: AutocodeConfigCandidateDetail): SettingsScop
     validate(["autocode", "sandbox", "distro", "cache_path"], (value): boolean => typeof value === "string")
     validate(["autocode", "sandbox", "distro", "expire"], (value): boolean =>
         typeof value === "string" || (typeof value === "number" && Number.isFinite(value)))
-    validate(["autocode", "skills", "freeze"], (value): boolean => typeof value === "boolean")
     validate(["autocode", "memory", "directory"], (value): boolean => typeof value === "string" && !!value.trim())
     if (Array.isArray(permissions)) permissions.forEach((rule: unknown, index: number): void => {
         if (externalRule(rule)) externalDirectory.push({ index, resource: rule.resource, effect: rule.effect })
@@ -260,8 +259,8 @@ function scopeProjection(candidate: AutocodeConfigCandidateDetail): SettingsScop
         file: candidate.path,
         scopeRoot: candidate.scopeRoot,
         roles: [...candidate.roles],
-        state: candidate.state,
-        revision: candidate.state === "unreadable" ? null
+        state: candidate.state === "unreadable" ? candidate.validity ?? "unreadable" : candidate.state,
+        revision: candidate.state === "unreadable" ? candidate.revision ?? null
             : settingsRevision(candidate.path, "bytes" in candidate ? candidate.bytes : null),
         values: rawValues(candidate),
         externalDirectory,
@@ -291,9 +290,8 @@ function canonicalTarget(target: (string | number)[]): string[] | undefined {
     if (samePath(target, ["sandbox", "sync_method"])) return ["autocode", "sandbox", "sync_method"]
     if (samePath(target, ["sandbox", "distro_cache_path"])) return ["autocode", "sandbox", "distro", "cache_path"]
     if (samePath(target, ["sandbox", "distro_expire"])) return ["autocode", "sandbox", "distro", "expire"]
-    if (samePath(target, ["skills", "freeze"])) return ["autocode", "skills", "freeze"]
     if (samePath(target, ["memory", "directory"])) return ["autocode", "memory", "directory"]
-    if (samePath(target, ["credentials", "provider"])) return ["credentials", "provider"]
+    if (samePath(target, ["credentials", "provider"])) return ["autocode", "credentials", "provider"]
     return undefined
 }
 
@@ -337,9 +335,8 @@ function effectiveValues(details: AutocodeConfigDetails, scopes: SettingsScope[]
     set(["autocode", "sandbox", "sync_method"], config.sandbox.sync_method)
     set(["autocode", "sandbox", "distro", "cache_path"], config.sandbox.distro_cache_path)
     set(["autocode", "sandbox", "distro", "expire"], config.sandbox.distro_expire)
-    set(["autocode", "skills", "freeze"], config.skills?.freeze)
     set(["autocode", "memory", "directory"], config.memory.directory)
-    set(["credentials", "provider"], config.credentials.provider)
+    set(["autocode", "credentials", "provider"], config.credentials.provider)
     return [...values.entries()]
         .filter(([key, value]): boolean => value.value !== null || cleared.has(key))
         .map(([, value]): SettingsEffectiveValue => value)
@@ -358,13 +355,35 @@ function effectivePermissions(details: AutocodeConfigDetails, scopes: SettingsSc
     })
 }
 
-export async function readSettings(context: SettingsContext): Promise<SettingsSnapshot> {
+export async function readSettings(context: SettingsContext, fs: SettingsFileSystem = defaultSettingsFs): Promise<SettingsSnapshot> {
     validateContext(context)
     try {
-        const details = await loadAutocodeConfigDetails(context)
+        let details = await loadAutocodeConfigDetails(context, fs)
+        let privateCandidate: AutocodeConfigCandidateDetail | undefined
+        const hidden = details.candidates.find((candidate): boolean => candidate.roles.includes("global") && candidate.state === "unreadable")
+        if (hidden && !details.failure && details.config && process.platform !== "win32" && fs.readFileSync === readFileSync) {
+            try {
+                const before = await secureSettingsState(hidden.path, fs)
+                const refreshed = await loadAutocodeConfigDetails(context, fs)
+                const after = await secureSettingsState(hidden.path, fs)
+                if (!sameDisk(before, after) || after.bytes === null || refreshed.failure || !refreshed.config
+                    || !refreshed.candidates.some((candidate): boolean => candidate.path === hidden.path && candidate.state === "unreadable")) {
+                    throw new SettingsError("conflict")
+                }
+                const raw = decodeDocument(after.bytes)
+                if (inspectCredentialProfilePresence(raw) !== "present") throw new SettingsError("invalid_config")
+                const document: unknown = getNodeValue(tree(raw))
+                validateGlobalCredentialDocument(document)
+                privateCandidate = { ...hidden, state: "valid", bytes: after.bytes, raw, document }
+                details = refreshed
+            } catch {
+                // Keep the redacted candidate unavailable when secure verification fails.
+            }
+        }
         const scopes: SettingsScope[] = []
         const byFile = new Map<string, SettingsScope>()
-        for (const candidate of details.candidates) {
+        for (const item of details.candidates) {
+            const candidate = privateCandidate && normalizedFile(item.path) === normalizedFile(privateCandidate.path) ? privateCandidate : item
             const key = normalizedFile(candidate.path)
             const existing = byFile.get(key)
             if (existing) {
@@ -389,10 +408,6 @@ export async function readSettings(context: SettingsContext): Promise<SettingsSn
                 credentialsProvider: DEFAULT_CREDENTIAL_PROVIDER,
                 distroCachePathHint: sandboxCachePathDefaultHint(),
                 distroExpireByMethod: { copy: DEFAULT_SANDBOX_COPY_EXPIRY_MS, otherwise: defaultSandboxExpiry("reflink") ?? null },
-                ...(!details.failure && (details.candidates.some((candidate): boolean => candidate.roles.includes("global") && candidate.state === "missing")
-                    || details.trace.some((event): boolean => samePath(event.target, ["skills", "freeze"])
-                        && !event.origin && !!event.cause && samePath(event.cause.path, ["autocode", "skills"])))
-                    && DEFAULT_SKILLS.freeze !== undefined ? { skillsFreeze: DEFAULT_SKILLS.freeze } : {}),
             },
             effective: details.config ? {
                 values: effectiveValues(details, scopes),
@@ -469,11 +484,11 @@ function field(value: string): boolean {
 
 function allowedLeaf(path: string[], global: boolean): boolean {
     if (path.some((segment): boolean => segment.length > MAX_SEGMENT || segment.includes("\0") || DANGEROUS_SEGMENTS.has(segment))) return false
-    if (global && samePath(path, ["credentials", "provider"])) return true
+    if (global && samePath(path, ["autocode", "credentials", "provider"])) return true
     if (samePath(path, ["autocode", "tier"]) || samePath(path, ["autocode", "sandbox", "sync_method"])
         || samePath(path, ["autocode", "sandbox", "distro", "cache_path"])
         || samePath(path, ["autocode", "sandbox", "distro", "expire"])
-        || samePath(path, ["autocode", "skills", "freeze"]) || samePath(path, ["autocode", "memory", "directory"])) return true
+        || samePath(path, ["autocode", "memory", "directory"])) return true
     if (path[0] !== "autocode") return false
     if (path[1] !== "tiers") return false
     if (path.length === 4) return tier(path[2]) && field(path[3])
@@ -482,14 +497,13 @@ function allowedLeaf(path: string[], global: boolean): boolean {
 
 function allowedValue(path: string[], value: unknown): value is SettingsScalar {
     if (typeof value === "string" && value.length > MAX_STRING) return false
-    if (samePath(path, ["credentials", "provider"])) return isCredentialProviderPolicy(value)
+    if (samePath(path, ["autocode", "credentials", "provider"])) return isCredentialProviderPolicy(value) && value !== "auto"
     if (samePath(path, ["autocode", "sandbox", "sync_method"])) {
         return value === "auto" || value === "overlayfs" || value === "reflink" || value === "copy"
     }
     if (samePath(path, ["autocode", "sandbox", "distro", "expire"])) {
         return typeof value === "string" || (typeof value === "number" && Number.isFinite(value))
     }
-    if (samePath(path, ["autocode", "skills", "freeze"])) return typeof value === "boolean"
     if (samePath(path, ["autocode", "memory", "directory"])) return typeof value === "string" && value.trim().length > 0
     return typeof value === "string"
 }
@@ -652,10 +666,11 @@ function editRule(raw: string, patch: Extract<SettingsPatch, { op: "insert-rule"
 }
 
 function checkGlobalPolicy(root: Node): void {
-    const credentials = checkedNode(root, ["credentials"])
-    if (credentials?.type === "object") checkedNode(credentials, ["provider"])
     const ac = checkedNode(root, ["autocode"])
-    if (ac?.type === "object") checkedNode(ac, ["credentials"])
+    if (ac?.type === "object") {
+        const credentials = checkedNode(ac, ["credentials"])
+        if (credentials?.type === "object") checkedNode(credentials, ["provider"])
+    }
     try {
         validateGlobalCredentialDocument(getNodeValue(root))
     } catch {
@@ -672,6 +687,12 @@ function editDocument(raw: string, patches: SettingsPatch[], global: boolean): s
             if (patch.op === "set") {
                 if (!allowedValue(patch.path, patch.value)) return invalidRequest()
                 raw = setNode(raw, patch.path, patch.value)
+            } else if (samePath(patch.path, ["autocode", "credentials", "provider"])) {
+                const root = tree(raw)
+                const credentials = checkedNode(root, ["autocode", "credentials"])
+                if (!credentials && checkedNode(root, ["credentials"])) {
+                    raw = createNode(raw, ["autocode", "credentials"], {})
+                } else raw = removeNode(raw, patch.path)
             } else raw = removeNode(raw, patch.path)
         } else if (patch.op === "create-provider" || patch.op === "delete-provider") {
             const path = ["autocode", "tiers", patch.name]
@@ -702,7 +723,8 @@ function missing(error: unknown): boolean {
     return record(error) && error.code === "ENOENT"
 }
 
-function safeParent(file: string, create: boolean): boolean {
+function safeParent(file: string, create: boolean, fs: SettingsFileSystem): boolean {
+    const { lstatSync, mkdirSync } = fs
     const parent = dirname(file)
     if (!isAbsolute(parent)) throw new SettingsError("io_error")
     const root = parsePath(parent).root
@@ -731,8 +753,9 @@ function safeParent(file: string, create: boolean): boolean {
 
 type DiskState = { bytes: Buffer | null; mode?: number }
 
-function diskState(file: string): DiskState {
-    if (!safeParent(file, false)) return { bytes: null }
+function diskState(file: string, fs: SettingsFileSystem): DiskState {
+    const { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } = fs
+    if (!safeParent(file, false, fs)) return { bytes: null }
     let before: ReturnType<typeof lstatSync>
     try {
         before = lstatSync(file)
@@ -761,6 +784,15 @@ function sameDisk(left: DiskState, right: DiskState): boolean {
         : right.bytes !== null && left.mode === right.mode && left.bytes.equals(right.bytes)
 }
 
+async function secureSettingsState(file: string, fs: SettingsFileSystem): Promise<DiskState> {
+    if (process.platform === "win32" || fs.readFileSync !== readFileSync) throw new SettingsError("io_error")
+    const secure = await readSecureAutocodeConfig(file)
+    if (secure.status !== "found") throw new SettingsError("conflict")
+    const state = diskState(file, fs)
+    if (state.bytes === null || !state.bytes.equals(Buffer.from(secure.contents, "utf8"))) throw new SettingsError("conflict")
+    return state
+}
+
 function targetCandidate(context: SettingsContext, scopeId: string): AutocodeConfigCandidate {
     const candidates = enumerateAutocodeConfigCandidates(context)
     const candidate = candidates.find((item): boolean => settingsScopeId(item.path) === scopeId)
@@ -781,8 +813,9 @@ function decodeDocument(bytes: Buffer | null): string {
     }
 }
 
-function commit(file: string, initial: DiskState, contents: string): void {
-    safeParent(file, true)
+async function commit(file: string, initial: DiskState, contents: string, fs: SettingsFileSystem, privateProfiles: boolean): Promise<void> {
+    const { closeSync, fchmodSync, linkSync, openSync, renameSync, unlinkSync, writeFileSync } = fs
+    safeParent(file, true, fs)
     const temporary = join(dirname(file), `.autocode-settings-${randomBytes(16).toString("hex")}.tmp`)
     let created = false
     try {
@@ -794,7 +827,8 @@ function commit(file: string, initial: DiskState, contents: string): void {
         } finally {
             closeSync(descriptor)
         }
-        if (!sameDisk(initial, diskState(file))) throw new SettingsError("conflict")
+        if (privateProfiles && !sameDisk(initial, await secureSettingsState(file, fs))) throw new SettingsError("conflict")
+        if (!sameDisk(initial, diskState(file, fs))) throw new SettingsError("conflict")
         // External writers can still race between this comparison and the atomic commit.
         if (initial.bytes === null) {
             try {
@@ -815,19 +849,26 @@ function commit(file: string, initial: DiskState, contents: string): void {
     }
 }
 
-async function performUpdate(context: SettingsContext, input: SettingsUpdateInput): Promise<SettingsSnapshot> {
+async function performUpdate(context: SettingsContext, input: SettingsUpdateInput, fs: SettingsFileSystem): Promise<SettingsSnapshot> {
     const candidate = targetCandidate(context, input.scopeId)
-    const initial = diskState(candidate.path)
+    const initial = diskState(candidate.path, fs)
     if (settingsRevision(candidate.path, initial.bytes) !== input.revision) throw new SettingsError("conflict")
     const original = decodeDocument(initial.bytes)
+    const privateProfiles = inspectCredentialProfilePresence(original) === "present"
+    if (privateProfiles) {
+        if (!candidate.roles.includes("global") || !sameDisk(initial, await secureSettingsState(candidate.path, fs))) {
+            throw new SettingsError("io_error")
+        }
+    }
     const updated = editDocument(original, input.patches, candidate.roles.includes("global"))
+    if (privateProfiles && !sameDisk(initial, await secureSettingsState(candidate.path, fs))) throw new SettingsError("conflict")
     if (updated === original) {
-        if (!sameDisk(initial, diskState(candidate.path))) throw new SettingsError("conflict")
-    } else commit(candidate.path, initial, updated)
-    return readSettings(context)
+        if (!sameDisk(initial, diskState(candidate.path, fs))) throw new SettingsError("conflict")
+    } else await commit(candidate.path, initial, updated, fs, privateProfiles)
+    return readSettings(context, fs)
 }
 
-export async function updateSettings(context: SettingsContext, input: unknown): Promise<SettingsSnapshot> {
+export async function updateSettings(context: SettingsContext, input: unknown, fs: SettingsFileSystem = defaultSettingsFs): Promise<SettingsSnapshot> {
     let request: SettingsUpdateInput
     try {
         validateContext(context)
@@ -838,7 +879,7 @@ export async function updateSettings(context: SettingsContext, input: unknown): 
     }
     const operation = settingsLock.then(async (): Promise<SettingsSnapshot> => {
         try {
-            return await performUpdate(context, request)
+            return await performUpdate(context, request, fs)
         } catch (error: unknown) {
             if (error instanceof SettingsError) throw error
             throw new SettingsError("io_error")

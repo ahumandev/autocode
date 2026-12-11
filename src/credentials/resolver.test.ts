@@ -415,7 +415,7 @@ describe("credential resolver on Windows", (): void => {
             })
 
             const error = await expectCredentialError((): Promise<unknown> => resolver.resolve("ssh", PROFILE_ID), "unsupported")
-            expect(error.message).toBe("Credential provider is unsupported on this platform; select a compatible credentials.provider in global autocode.jsonc.")
+            expect(error.message).toBe("Credential provider is unsupported on this platform; select a compatible autocode.credentials.provider in global autocode.jsonc.")
             expect(native.read).not.toHaveBeenCalled()
             expect(plaintext.read).not.toHaveBeenCalled()
             expect(onSource).not.toHaveBeenCalled()

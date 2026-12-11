@@ -4,6 +4,7 @@ import { createHash } from "node:crypto"
 import { EventEmitter } from "node:events"
 import type { OpencodeClient } from "@opencode-ai/sdk"
 import { createCredentialResolver } from "../credentials/resolver"
+import { LinuxProfilePartialError, type LinuxProfileWriteGuard } from "../credentials/linux"
 import type { CredentialKind, CredentialProvider, CredentialProviderPolicy, CredentialReadResult } from "../credentials/types"
 import type { WindowsProfilePin } from "../credentials/windows"
 import { serializeCredentialEnvelope } from "../credentials/validation"
@@ -53,6 +54,7 @@ function fixture(
     platform: NodeJS.Platform = "linux",
     initialPolicy: CredentialProviderPolicy = "text",
     writeWindows?: (kind: CredentialKind, id: string, fields: Fields, pin: Readonly<WindowsProfilePin>, expectedStamp: string) => Promise<void>,
+    enableLinux: boolean = false,
 ) {
     const stores: Stores = { text: new Map(), windows: new Map(), linux: new Map() }
     const writes: Array<{ provider: CredentialServiceProvider; kind: CredentialKind; id: string; fields: Fields; expected?: CredentialWritePrecondition; sid?: string; pin?: Readonly<WindowsProfilePin> }> = []
@@ -86,6 +88,19 @@ function fixture(
         createProvider: async (name: CredentialServiceProvider): Promise<CredentialProvider> =>
             name === "text" ? plaintext : name === "windows" ? windows : linux,
         windowsInventoryComplete: true,
+        ...(enableLinux ? { linuxWriter: {
+            async write(kind: CredentialKind, id: string, profile: unknown, guard: { status: "missing" | "found"; profile?: unknown }): Promise<void> {
+                const key = `${kind}/${id}`
+                const current = stores.linux.get(key)
+                if (guard.status === "missing" ? current !== undefined : JSON.stringify(current) !== JSON.stringify(guard.profile)) throw new Error("changed")
+                stores.linux.set(key, { ...profile as Fields })
+            },
+            async delete(kind: CredentialKind, id: string, guard: LinuxProfileWriteGuard): Promise<void> {
+                const key = `${kind}/${id}`
+                if (JSON.stringify(stores.linux.get(key)) !== JSON.stringify("profile" in guard ? guard.profile : undefined)) throw new Error("changed")
+                stores.linux.delete(key)
+            },
+        } } : {}),
         getWindowsStamp: (result): string | undefined => result.status === "found" ? fixtureStamp(result.profile) : undefined,
         writePlaintextAtomic: async (kind, id, fields, expected, expectedSid, pin): Promise<void> => {
             writes.push({ provider: "text", kind, id, fields: { ...fields }, expected, sid: expectedSid, pin })
@@ -197,9 +212,7 @@ describe("AutoChamber credential profiles", (): void => {
         expect(ssh?.values).toEqual({
             host: "server.example.test", username: USER, port: "2222", keyfile: "/keys/id", agent: "agent-socket",
         })
-        expect(listing.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({
-            connection: "postgres://private/database", username: "private-db-user",
-        })
+        expect(listing.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({ username: "private-db-user" })
         expect(listing.profiles.find((profile): boolean => profile.kind === "rest")?.values).toBeUndefined()
         expect(JSON.stringify(listing)).not.toContain(SECRET)
     })
@@ -226,6 +239,50 @@ describe("AutoChamber credential profiles", (): void => {
         expect(success(await fixture("linux", "text").service.listCredentialProfiles()).createDestination).toBe("text")
         expect(success(await fixture("linux", "linux").service.listCredentialProfiles()).createDestination).toBeUndefined()
         expect(success(await fixture("linux", "windows").service.listCredentialProfiles()).createDestination).toBeUndefined()
+    })
+
+    test("blocks Windows text writes when pinned config access is unavailable", async (): Promise<void> => {
+        const service = createCredentialProfileService({
+            platform: "win32",
+            getWindowsIdentity: async (): Promise<WindowsProfilePin> => ({ sid: SID, authenticationId: AUTHENTICATION_ID }),
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "text",
+        })
+        const listing = success(await service.listCredentialProfiles())
+        expect(listing.createDestination).toBeUndefined()
+        expect(listing.providers.find((item): boolean => item.provider === "text")?.readOnly).toBe(true)
+        expectFailure(await service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true,
+        }), "provider_unavailable")
+    }, process.platform === "win32" ? 120_000 : 5_000)
+
+    test("blocks Windows profile mutations without a caller-pinned, revision-guarded writer", async (): Promise<void> => {
+        const fields = { authorization: SECRET }
+        const service = createCredentialProfileService({
+            platform: "win32",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "windows",
+            getWindowsIdentity: async (): Promise<WindowsProfilePin> => ({ sid: SID, authenticationId: AUTHENTICATION_ID }),
+            createProvider: async (): Promise<CredentialProvider> => ({
+                enumerate: async (kind): Promise<string[]> => kind === "rest" ? ["API"] : [],
+                read: async (kind, id) => kind === "rest" && id === "API"
+                    ? { status: "found", profile: fields } : { status: "missing" },
+            }),
+            windowsInventoryComplete: true,
+            getWindowsStamp: (result): string | undefined => result.status === "found" ? fixtureStamp(result.profile) : undefined,
+        })
+        const listing = success(await service.listCredentialProfiles())
+        expect(listing.createDestination).toBeUndefined()
+        expect(listing.profiles[0]).toMatchObject({ readOnly: true, configured: { authorization: true } })
+        expect(listing.profiles[0].revision).toBeUndefined()
+        expectFailure(await service.createCredentialProfile({
+            kind: "rest", id: "other", provider: "windows", fields,
+        }), "provider_unavailable")
+        expectFailure(await service.updateCredentialProfile({
+            kind: "rest", id: "api", provider: "windows", revision: "A".repeat(43),
+            fields: { authorization: { op: "set", value: "replacement" } },
+        }), "provider_unavailable")
+        expectFailure(await service.deleteCredentialProfile({
+            kind: "rest", id: "api", provider: "windows", revision: "A".repeat(43), confirm: true,
+        }), "provider_unavailable")
     })
 
     test("reports no create destination when collision inventory is unavailable", async (): Promise<void> => {
@@ -340,7 +397,7 @@ describe("AutoChamber credential profiles", (): void => {
         expect(results[0].values).toEqual({
             host: ssh.host, username: USER, port: "2200", keyfile: "/fixture/key", agent: "fixture-agent",
         })
-        expect(results[1].values).toEqual({ connection: db.connection, username: db.username })
+        expect(results[1].values).toEqual({ username: db.username })
         expect(results[2].values).toBeUndefined()
         expect(results[0].configured).toEqual({ host: true, username: true, port: true, keyfile: true, agent: true, password: true, keypass: true })
         expect(f.writes[0].expected).toEqual({ status: "missing" })
@@ -380,6 +437,17 @@ describe("AutoChamber credential profiles", (): void => {
         expect(JSON.parse(successOutput as string)).toEqual(["fixture_schema"])
         expect(JSON.stringify(successOutput)).not.toContain(SECRET)
         expect(JSON.stringify(successOutput)).not.toContain(USER)
+    })
+
+    test("never returns embedded DB connection credentials in profile summaries", async (): Promise<void> => {
+        const f = fixture()
+        const connection = `postgres://user:${SECRET}@localhost/example`
+        const created = await create(f, "db", "embedded", { connection })
+        expect(created.configured.connection).toBe(true)
+        expect(JSON.stringify(created)).not.toContain(connection)
+        const listing = success(await f.service.listCredentialProfiles())
+        expect(listing.profiles[0].configured.connection).toBe(true)
+        expect(JSON.stringify(listing)).not.toContain(SECRET)
     })
 
     test("REST profiles supply authorization, Basic auth and explicit header override", async (): Promise<void> => {
@@ -568,7 +636,7 @@ describe("AutoChamber credential profiles", (): void => {
         const list = success(await f.service.listCredentialProfiles())
         expect(list.profiles[0]).toMatchObject({ provider: "linux", readOnly: true, unavailable: false })
         expect((await f.resolver.resolve("rest", "api")).provider).toBe("linux")
-        expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "linux", fields: { authorization: SECRET } }), "provider_not_allowed")
+        expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "linux", fields: { authorization: SECRET } }), "provider_unavailable")
         expectFailure(await f.service.createCredentialProfile({ kind: "rest", id: "api", provider: "text", fields: { authorization: SECRET }, confirmPlaintext: true }), "duplicate_profile")
         f.stores.linux.clear()
         expect((await f.resolver.resolve("rest", "api")).provider).toBe("text")
@@ -580,6 +648,45 @@ describe("AutoChamber credential profiles", (): void => {
         const otherPlatform = fixture("darwin", "auto")
         await create(otherPlatform, "rest", "api", { authorization: SECRET })
         expect((await otherPlatform.resolver.resolve("rest", "api")).provider).toBe("text")
+    })
+
+    test("creates, updates and deletes Linux profiles with native guards", async (): Promise<void> => {
+        const f = fixture("linux", "linux", undefined, true)
+        expect(success(await f.service.listCredentialProfiles()).createDestination).toBe("linux")
+        const created = success(await f.service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "linux", fields: { authorization: SECRET },
+        }))
+        expect(f.stores.linux.get("rest/API")).toEqual({ authorization: SECRET })
+        const updated = success(await f.service.updateCredentialProfile({
+            kind: "rest", id: "api", provider: "linux", revision: created.revision,
+            fields: { authorization: { op: "set", value: `${SECRET}-updated` } },
+        }))
+        expectFailure(await f.service.updateCredentialProfile({
+            kind: "rest", id: "api", provider: "linux", revision: created.revision,
+            fields: { authorization: { op: "set", value: "stale" } },
+        }), "stale_revision")
+        expect(success(await f.service.deleteCredentialProfile({
+            kind: "rest", id: "api", provider: "linux", revision: updated.revision, confirm: true,
+        }))).toEqual({ deleted: true })
+        expect(f.stores.linux.has("rest/API")).toBe(false)
+    })
+
+    test("reports uncertain Linux writes without exposing secrets", async (): Promise<void> => {
+        const service = createCredentialProfileService({
+            platform: "linux",
+            loadPolicy: async (): Promise<CredentialProviderPolicy> => "linux",
+            createProvider: async (): Promise<CredentialProvider> => ({
+                enumerate: async (): Promise<string[]> => [],
+                read: async () => ({ status: "missing" }),
+            }),
+            linuxWriter: {
+                async write(): Promise<void> { throw new LinuxProfilePartialError() },
+                async delete(): Promise<void> { throw new LinuxProfilePartialError() },
+            },
+        })
+        expectFailure(await service.createCredentialProfile({
+            kind: "rest", id: "api", provider: "linux", fields: { authorization: SECRET },
+        }), "partial_write")
     })
 
     test("unavailable native inventory blocks plaintext mutation and writer failures stay sanitized", async (): Promise<void> => {
@@ -625,13 +732,13 @@ describe("AutoChamber credential profiles", (): void => {
         expect(f.writes).toHaveLength(1)
     })
 
-    test("Windows update rejects raw-byte drift and missing stamps with unchanged decoded fields", async (): Promise<void> => {
+    test("Windows update and delete reject raw-byte drift and missing stamps with unchanged decoded fields", async (): Promise<void> => {
         const original = '{"version":1,"kind":"rest","fields":{"authorization":"synthetic"}}'
         const changed = '{ "version": 1, "kind": "rest", "fields": { "authorization": "synthetic" } }'
         let raw = original
         let reads = 0
         let changeAt = 0
-        let provideStamp = true
+        let missingStampAt = 0
         let writes = 0
         const stamps = new WeakMap<object, string>()
         const provider: CredentialProvider = {
@@ -650,18 +757,28 @@ describe("AutoChamber credential profiles", (): void => {
             getWindowsIdentity: async (): Promise<WindowsProfilePin> => ({ sid: SID, authenticationId: AUTHENTICATION_ID }),
             createProvider: async (): Promise<CredentialProvider> => provider,
             windowsInventoryComplete: true,
-            getWindowsStamp: (result): string | undefined => provideStamp ? stamps.get(result) : undefined,
+            getWindowsStamp: (result): string | undefined => reads === missingStampAt ? undefined : stamps.get(result),
             writeWindows: async (): Promise<void> => { writes++ },
+            deleteWindows: async (): Promise<void> => { writes++ },
         })
         const summary = success(await service.listCredentialProfiles()).profiles[0]
         const request = { kind: "rest", id: "api", provider: "windows", revision: summary.revision, confirm: true,
             fields: { authorization: { op: "set", value: "replacement" } } }
-        changeAt = reads + 2
-        expectFailure(await service.updateCredentialProfile(request), "stale_revision")
-        raw = original
-        changeAt = 0
-        provideStamp = false
-        expectFailure(await service.updateCredentialProfile(request), "provider_unavailable")
+        const deletion = { kind: request.kind, id: request.id, provider: request.provider, revision: request.revision, confirm: true }
+        for (const action of [
+            (): ReturnType<typeof service.updateCredentialProfile> => service.updateCredentialProfile(request),
+            (): ReturnType<typeof service.deleteCredentialProfile> => service.deleteCredentialProfile(deletion),
+        ]) {
+            changeAt = reads + 2
+            expectFailure<unknown>(await action(), "stale_revision")
+            raw = original
+            changeAt = 0
+            for (const offset of [1, 2]) {
+                missingStampAt = reads + offset
+                expectFailure<unknown>(await action(), "provider_unavailable")
+                missingStampAt = 0
+            }
+        }
         expect(writes).toBe(0)
     })
 
@@ -717,7 +834,7 @@ describe("AutoChamber credential profiles", (): void => {
                     kind: "rest", id: "api", provider: providerName,
                     fields: { authorization: "synthetic" }, confirmPlaintext: true,
                 })
-                expectFailure(result, "provider_unavailable")
+                expectFailure(result, drift === "after" ? "partial_write" : "provider_unavailable")
                 expect(writes).toBe(drift === "before" ? 0 : 1)
                 expect(JSON.stringify(result)).not.toContain(AUTHENTICATION_ID)
             }

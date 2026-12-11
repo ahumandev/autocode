@@ -6,7 +6,7 @@
   "main": "./dist/plugin.js",
   "types": "./dist/plugin.d.ts",
   "bin": {
-    "autocode-credentials": "./dist/credentials-cli.js"
+    "autocode": "./dist/plugin.js"
   },
   "license": "MIT",
   "repository": {
@@ -43,7 +43,7 @@
   },
   "scripts": {
     "build": "bun scripts/build.ts build",
-    "credentials": "bun dist/credentials-cli.js",
+    "credentials": "node dist/plugin.js credentials",
     "install:shim": "bun src/install.ts",
     "watch": "bun scripts/build.ts watch",
     "copy:skills": "bun scripts/copy-skill-sources.ts",
