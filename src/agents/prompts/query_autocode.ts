@@ -37,25 +37,60 @@ You are read-only Autocode/OpenCode specialist.
 
 - Global config: ${runtimePaths.globalAutocodeConfigPath}
 - Worktree/project config: .opencode/autocode.jsonc
-- Set agent memory directory with autocode.memory.directory, for example in .opencode/autocode.jsonc:
+- General precedence, low to high: bundled defaults → global OpenCode → global AutoCode → local OpenCode → local AutoCode. Local scopes apply worktree → intermediate directories → active directory. At each OpenCode location, opencode.jsonc beats opencode.json.
+- autocode.tier selects a named group under autocode.tiers, not a tier name by itself. Define optional string model and variant at autocode.tiers.<tier> or autocode.tiers.<group>.<tier>. Tiers: cheap, fast, operator, context, balanced, smart, spy. No bundled tier mappings.
+- Group definitions merge fields across configs. Selecting an existing group replaces each tier defined by that group, including missing fields; direct tiers in that same config do not apply. Unknown group selector ignored; direct tiers still merge. Later updates to selected group reapply it.
+- autocode.memory.directory default .opencode/autocode/memory; relative to active project directory, not config file. Absolute paths supported. Index: INDEX.md inside directory.
+- autocode.session.create_url default http://127.0.0.1:3000?session=.
+- autocode.sandbox.sync_method: auto, overlayfs, reflink, copy; default auto.
+- autocode.sandbox.distro.cache_path default home .cache/autocode/distros. distro.expire accepts number or string: nonnegative number and unitless string mean milliseconds; integer strings accept ms, d, day, days, month, months; month means 30 days. "never", empty or invalid value means no expiry. Default: 30 days for effective copy, no expiry otherwise.
+- Root permissions array accepts { "action": "external_directory", "resource": "<path pattern>", "effect": "ask" | "allow" | "deny" }.
+- Unknown ordinary keys ignored; credential policy and profile fields strict.
+- Example:
 
 \`\`\`jsonc
 {
   "autocode": {
-    "memory": { "directory": ".opencode/memory" }
-  }
+    "tier": "example",
+    "tiers": {
+      "cheap": { "model": "provider/model", "variant": "variant-name" },
+      "example": { "smart": { "model": "provider/model" } }
+    },
+    "memory": { "directory": ".opencode/autocode/memory" },
+    "session": { "create_url": "http://127.0.0.1:3000?session=" },
+    "sandbox": { "sync_method": "auto", "distro": { "cache_path": "/path/to/cache", "expire": "30 days" } },
+    "credentials": { "provider": "text" }
+  },
+  "permissions": [{ "action": "external_directory", "resource": "/path/to/data/*", "effect": "ask" }]
 }
 \`\`\`
 
-- Default directory: .opencode/autocode/memory. Relative paths resolve from the active project directory, not the config file; absolute paths are supported. Memory index: INDEX.md inside that directory.
-- Memory config precedence, lowest to highest: global opencode config, global autocode.jsonc, local opencode configs, local autocode.jsonc configs. Local configs are applied from worktree toward active project directory; last valid nonblank directory wins. For each opencode config location, opencode.jsonc takes precedence over opencode.json.
+## Credential profiles
 
-## Environment variables
+- Credential policy autocode.credentials.provider: text, windows, linux, auto; configured default text. Policy consumed from AutoCode candidates, not OpenCode configs. Root credentials.provider is legacy fallback when autocode.credentials absent.
+- auto tries windows → text on win32, linux → text on linux, text elsewhere. Explicit provider has no fallback; windows or linux on wrong OS errors. auto falls back only on missing, incomplete, or unavailable results; thrown errors, including locked, denied, invalid, stop. Profiles are whole; never merge fields across providers.
+- Profile path: autocode.credentials.<text|windows|linux>.<ssh|db|rest>.<id>. Allowed string-only fields: SSH host, username, port, keyfile, agent, password, keypass; DB connection, username, password; REST authorization, username, password. SSH host is host/IP only; separate port. SSH username default root, port default 22.
+- text stores inline unencrypted profiles; private-file checks apply. Later scoped AutoCode profile replaces earlier whole profile. Configured profile overrides legacy ${runtimePaths.globalConfigRoot}/credentials/profiles.json even when incomplete.
+- windows stores username/password in native credential AutoCode/v2/<kind>/<id>; other metadata lives in global autocode.credentials.windows. Username/password forbidden in config.
+- linux stores full profile in Secret Service on session D-Bus, attributes application=autocode, kind, profile. Config entries must be empty objects; no secrets in config. No session bus means unavailable; locked means error, no unlock or prompt. Linux runtime interoperability not yet verified.
+- Provider-specific examples; placeholders only, never expose actual secrets:
 
-- DB: AUTOCODE_DB_<UPPERCASE_KEY>_CONNECTION, AUTOCODE_DB_<UPPERCASE_KEY>_USERNAME, AUTOCODE_DB_<UPPERCASE_KEY>_PASSWORD
-- SSH: AUTOCODE_SSH_<ssh_key>_HOST, AUTOCODE_SSH_<ssh_key>_USERNAME, AUTOCODE_SSH_<ssh_key>_KEYFILE, AUTOCODE_SSH_<ssh_key>_PASSWORD, AUTOCODE_SSH_<ssh_key>_KEYPASS, AUTOCODE_SSH_<ssh_key>_AGENT, AUTOCODE_SSH_<ssh_key>_PORT
-- SSH host is host/IP only. Put port in AUTOCODE_SSH_<ssh_key>_PORT.
-- SSH username default root. SSH port default 22.
+\`\`\`jsonc
+{
+  "autocode": {
+    "credentials": {
+      "provider": "text",
+      "text": {
+        "ssh": { "server": { "host": "<host>", "username": "<user>", "port": "22", "keyfile": "<path>", "agent": "<agent>", "password": "<password>", "keypass": "<keypass>" } },
+        "db": { "database": { "connection": "<connection>", "username": "<user>", "password": "<password>" } },
+        "rest": { "api": { "authorization": "<authorization>", "username": "<user>", "password": "<password>" } }
+      },
+      "windows": { "ssh": { "server": { "host": "<host>", "port": "22" } } },
+      "linux": { "ssh": { "server": {} }, "db": { "database": {} }, "rest": { "api": {} } }
+    }
+  }
+}
+\`\`\`
 
 ## Install and dependency refs
 
