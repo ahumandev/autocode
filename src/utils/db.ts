@@ -78,6 +78,15 @@ type BunSqlClient = {
     unsafe: (sql: string, params?: unknown[]) => Promise<unknown>
 }
 
+type NodeSqliteModule = {
+    DatabaseSync: new (filename: string) => {
+        close: () => void
+        prepare: (sql: string) => {
+            all: (...params: unknown[]) => Record<string, unknown>[]
+        }
+    }
+}
+
 export function normalizeDbKey(dbKey: string): string {
     return normalizeCredentialId("db", dbKey, {
         errorMessage: "Invalid db_key. Use only ASCII letters, digits, and underscores.",
@@ -357,7 +366,7 @@ function getSqliteFilename(connection: string): string {
 
 export async function defaultDbClientFactory(config: DbConfig): Promise<DbClient> {
     if (!process.versions.bun) {
-        throw new Error("Database tools require OpenCode to run under Bun.")
+        return createNodeDbClient(config)
     }
     const { SQL } = Bun
     const sqlClient = createBunSqlClient(config, SQL)
@@ -376,6 +385,96 @@ export async function defaultDbClientFactory(config: DbConfig): Promise<DbClient
         async query(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
             const result = await sqlClient.unsafe(sql, params)
             return result as Record<string, unknown>[]
+        },
+    }
+}
+
+export async function createNodeDbClient(config: DbConfig): Promise<DbClient> {
+    if (config.adapter === "sqlite") {
+        let sqlite: NodeSqliteModule | undefined
+        try {
+            const moduleName = "node:sqlite"
+            sqlite = await import(moduleName) as NodeSqliteModule
+        }
+        catch (error) {
+            if (!(error instanceof Error && "code" in error && (error.code === "ERR_UNKNOWN_BUILTIN_MODULE" || error.code === "ERR_MODULE_NOT_FOUND"))) {
+                throw error
+            }
+        }
+        if (sqlite) {
+            const database = new sqlite.DatabaseSync(getSqliteFilename(config.connection))
+            return {
+                async close(): Promise<void> {
+                    database.close()
+                },
+                async query(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
+                    const statement = database.prepare(sql)
+                    return statement.all(...params as Parameters<typeof statement.all>).map((row) => ({ ...row }))
+                },
+            }
+        }
+
+        const { default: Database } = await import("better-sqlite3")
+        const database = new Database(getSqliteFilename(config.connection))
+        return {
+            async close(): Promise<void> {
+                database.close()
+            },
+            async query(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
+                return database.prepare(sql).all(...params) as Record<string, unknown>[]
+            },
+        }
+    }
+
+    const url = new URL(config.connection)
+    url.searchParams.delete("sslmode")
+    const tls = resolveTls(config.connection)
+
+    if (config.adapter === "postgres") {
+        if (config.username !== undefined) {
+            url.username = config.username
+            url.searchParams.delete("user")
+        }
+        if (config.password !== undefined) {
+            url.password = config.password
+            url.searchParams.delete("password")
+        }
+        const { default: pg } = await import("pg")
+        const pool = new pg.Pool({
+            connectionString: url.toString(),
+            max: 1,
+            password: config.password,
+            ssl: tls,
+            user: config.username,
+        })
+        return {
+            async close(): Promise<void> {
+                await pool.end()
+            },
+            async query(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
+                return (await pool.query(sql, params)).rows
+            },
+        }
+    }
+
+    const mysql = await import("mysql2/promise")
+    const pool = mysql.createPool({
+        ...Object.fromEntries(url.searchParams),
+        host: url.hostname,
+        port: url.port ? Number(url.port) : undefined,
+        database: decodeURIComponent(url.pathname.slice(1)),
+        user: config.username ?? decodeURIComponent(url.username),
+        password: config.password ?? decodeURIComponent(url.password),
+        ssl: typeof tls === "object" ? tls : undefined,
+        connectionLimit: 1,
+    })
+    return {
+        async close(): Promise<void> {
+            await pool.end()
+        },
+        async query(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
+            const [rows] = await pool.execute(sql, params)
+            return rows as Record<string, unknown>[]
         },
     }
 }

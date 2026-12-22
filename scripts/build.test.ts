@@ -264,6 +264,14 @@ test("creates exact portable bundle and declaration arguments", (): void => {
         "sshcrypto.node",
         "--external",
         "dbus-next",
+        "--external",
+        "better-sqlite3",
+        "--external",
+        "mysql2",
+        "--external",
+        "mysql2/promise",
+        "--external",
+        "pg",
     ])
     expect(createBundleArgs(true)).toEqual([...createBundleArgs(false), "--watch"])
     expect(createDeclarationArgs(false)).toEqual([

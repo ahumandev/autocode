@@ -67,7 +67,7 @@ export function createBundleArgs(watch: boolean): string[] {
     // OpenCode can run plugins in Node, where import.meta.require is unavailable.
     // Emit createRequire and leave optional Bun APIs to the tools that use them.
     // External native SSH modules make ssh2 catch their absence and use JavaScript crypto fallback.
-    const args = ["build", pluginEntry, "--outdir", distDirectory, "--target", "node", "--format", "esm", "--external", "bun", `--alias=cpu-features:${cpuFeaturesShim}`, "--external", "ssh2", "--external", "sshcrypto.node", "--external", "dbus-next"]
+    const args = ["build", pluginEntry, "--outdir", distDirectory, "--target", "node", "--format", "esm", "--external", "bun", `--alias=cpu-features:${cpuFeaturesShim}`, "--external", "ssh2", "--external", "sshcrypto.node", "--external", "dbus-next", "--external", "better-sqlite3", "--external", "mysql2", "--external", "mysql2/promise", "--external", "pg"]
     if (watch) args.push("--watch")
     return args
 }
