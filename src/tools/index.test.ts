@@ -790,6 +790,7 @@ describe("tool registrations", () => {
             const cfg = createConfig()
             await configurePlugin(plugin, cfg)
             expect(Object.keys(plugin.tool ?? {}).sort()).toEqual([
+                "autocode_autochamber_install",
                 "autocode_concept_create",
                 "autocode_concept_list",
                 "autocode_concept_read",

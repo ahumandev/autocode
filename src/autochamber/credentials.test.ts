@@ -645,7 +645,7 @@ describe("AutoChamber credential profiles", (): void => {
         ])
         expect(dbCalls).toBe(0)
         expect(sshCalls).toBe(0)
-        expect(JSON.stringify(dbOutput)).toContain("Credential read failed.")
+        expect(JSON.stringify(dbOutput)).toContain("Credential profile is missing.")
         expect(JSON.stringify(sshOutput)).toContain("SSH credential resolution failed")
         for (const output of [dbOutput, sshOutput]) {
             expect(JSON.stringify(output)).not.toContain(SECRET)
