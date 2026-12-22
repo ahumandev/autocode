@@ -1,5 +1,5 @@
 import { createRuntimeCredentialResolver } from "@/credentials/runtime"
-import type { CredentialResolver, DbCredentialProfile } from "@/credentials/types"
+import { CredentialError, type CredentialResolver, type DbCredentialProfile } from "@/credentials/types"
 import { normalizeCredentialId, resolveCredentialProfile } from "@/credentials/lookup"
 import { detectDbAdapter, normalizeConnectionString, type DbAdapter } from "./db-connection"
 
@@ -94,6 +94,31 @@ export function normalizeDbKey(dbKey: string): string {
     })
 }
 
+export function sanitizeCredentialError(error: unknown): CredentialError | undefined {
+    try {
+        if (error instanceof CredentialError) {
+            const code = Object.getOwnPropertyDescriptor(error, "code")?.value
+            switch (code) {
+                case "locked":
+                case "denied":
+                case "invalid":
+                case "unsafe_location":
+                case "too_large":
+                case "failed":
+                case "missing":
+                case "incomplete":
+                case "unavailable":
+                case "unsupported":
+                    return new CredentialError(code)
+            }
+        }
+    }
+    catch {
+        // Resolver errors may contain unsafe accessors or proxies.
+    }
+    return undefined
+}
+
 export async function loadDbConfig(dbKey: string, credentialResolver: CredentialResolver = createRuntimeCredentialResolver()): Promise<DbConfig> {
     const normalizedDbKey = normalizeDbKey(dbKey)
     let profile: DbCredentialProfile
@@ -101,8 +126,8 @@ export async function loadDbConfig(dbKey: string, credentialResolver: Credential
     try {
         profile = (await resolveCredentialProfile("db", normalizedDbKey, credentialResolver)).profile
     }
-    catch {
-        throw new Error("Credential read failed.")
+    catch (error) {
+        throw sanitizeCredentialError(error) ?? new Error("Credential read failed.")
     }
 
     const rawConnection = profile.connection?.trim()

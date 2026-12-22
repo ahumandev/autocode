@@ -3,6 +3,16 @@ import { createInstallCommand } from "./install"
 import { createPlatformCapabilities } from "../utils/platform"
 
 describe("install command", () => {
+    test.each(["linux", "win32"] as const)("requests AutoChamber setup on %s before any early stop", (platform): void => {
+        const command = createInstallCommand(createPlatformCapabilities(platform))
+        const template = command.template
+        expect(command.agent).toBe("execute-os")
+        expect(template).toContain("`autocode_autochamber_install`")
+        expect(template.indexOf("`autocode_autochamber_install`")).toBeLessThan(template.indexOf("then report dependencies OK and stop"))
+        expect(template).toContain("absolute folder and manual instructions")
+        expect(template).toContain("Do not claim installation completed.")
+    })
+
     test("uses CMD-only Windows dependency remediation guidance", () => {
         const template = createInstallCommand(createPlatformCapabilities("win32")).template
 

@@ -42,9 +42,6 @@ export type PlaintextCredentialStoreReadResult =
 
 const path = process.platform === "win32" ? win32 : posix
 const MAX_WINDOWS_PATH_LENGTH = 259
-const PRIVATE_DIRECTORY_MODE = 0o700
-const PRIVATE_FILE_MODE = 0o600
-const PERMISSION_MASK = 0o7777
 
 function readOwnDataValue(value: object, key: string): unknown {
     const descriptor = Object.getOwnPropertyDescriptor(value, key)
@@ -355,8 +352,7 @@ export async function resolvePlaintextCredentialStorePath(options?: PlaintextCre
     }
 }
 
-async function inspectPrivatePosixFile(storePath: string, uid: number): Promise<Stats | undefined> {
-    const parent = path.dirname(storePath)
+async function inspectPosixFile(storePath: string): Promise<Stats | undefined> {
     let file: Stats | undefined
     for (const current of ancestorPaths(storePath).reverse()) {
         const metadata = await lstatIfExists(current)
@@ -366,13 +362,8 @@ async function inspectPrivatePosixFile(storePath: string, uid: number): Promise<
         if (metadata.isSymbolicLink() || (current !== storePath && !metadata.isDirectory())) {
             throw new CredentialError("denied")
         }
-        if (current === parent
-            && (metadata.uid !== uid || (metadata.mode & PERMISSION_MASK) !== PRIVATE_DIRECTORY_MODE)) {
-            throw new CredentialError("denied")
-        }
         if (current === storePath) {
-            if (!metadata.isFile() || metadata.uid !== uid || metadata.nlink !== 1
-                || (metadata.mode & PERMISSION_MASK) !== PRIVATE_FILE_MODE) {
+            if (!metadata.isFile() || metadata.nlink !== 1) {
                 throw new CredentialError("denied")
             }
             file = metadata
@@ -381,12 +372,8 @@ async function inspectPrivatePosixFile(storePath: string, uid: number): Promise<
     return file
 }
 
-async function readPrivatePosixFile(storePath: string): Promise<SecureWindowsFileReadResult> {
-    if (typeof process.getuid !== "function") {
-        throw new CredentialError("unsupported")
-    }
-    const uid = process.getuid()
-    const before = await inspectPrivatePosixFile(storePath, uid)
+async function readPosixFile(storePath: string): Promise<SecureWindowsFileReadResult> {
+    const before = await inspectPosixFile(storePath)
     if (before === undefined) {
         return { status: "missing" }
     }
@@ -397,8 +384,7 @@ async function readPrivatePosixFile(storePath: string): Promise<SecureWindowsFil
     const file = await open(storePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
     try {
         const opened = await file.stat()
-        if (!opened.isFile() || opened.uid !== uid || opened.nlink !== 1
-            || (opened.mode & PERMISSION_MASK) !== PRIVATE_FILE_MODE
+        if (!opened.isFile() || opened.nlink !== 1
             || opened.dev !== before.dev || opened.ino !== before.ino) {
             throw new CredentialError("denied")
         }
@@ -418,7 +404,7 @@ async function readPrivatePosixFile(storePath: string): Promise<SecureWindowsFil
             if (length > MAX_PLAINTEXT_STORE_BYTES) {
                 throw new CredentialError("too_large")
             }
-            const after = await inspectPrivatePosixFile(storePath, uid)
+            const after = await inspectPosixFile(storePath)
             if (after === undefined || after.dev !== opened.dev || after.ino !== opened.ino) {
                 throw new CredentialError("denied")
             }
@@ -439,7 +425,7 @@ export async function readSecureAutocodeConfig(configPath: string): Promise<Secu
     try {
         return process.platform === "win32"
             ? await readSecureWindowsFile(configPath, MAX_PLAINTEXT_STORE_BYTES)
-            : await readPrivatePosixFile(configPath)
+            : await readPosixFile(configPath)
     } catch (error: unknown) {
         throw sanitizePlaintextError(error)
     }
@@ -456,7 +442,7 @@ export async function readPlaintextCredentialStore(options?: PlaintextCredential
             if (settings.expectedSid !== undefined) {
                 throw new CredentialError("unsupported")
             }
-            result = await readPrivatePosixFile(storePath)
+            result = await readPosixFile(storePath)
         }
         return result.status === "missing"
             ? { status: "missing" }
@@ -501,7 +487,7 @@ async function readTextProfilesFromConfig(configPath: string, settings: Plaintex
     }
     const secure = process.platform === "win32"
         ? await readSecureWindowsFile(configPath, MAX_PLAINTEXT_STORE_BYTES, { expectedSid: settings.expectedSid })
-        : await readPrivatePosixFile(configPath)
+        : await readPosixFile(configPath)
     if (secure.status === "missing") return {}
     try {
         return parseGlobalCredentialProfiles(secure.contents).text ?? {}

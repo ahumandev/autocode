@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { readConfigForDisplay, validateConfigWrite } from "./config-display"
 
 describe.skipIf(process.platform !== "linux")("global display reads", (): void => {
-test.serial("require private permissions, including aliases", async (): Promise<void> => {
+test.serial("accepts non-private config permissions, including aliases", async (): Promise<void> => {
     const root = await mkdtemp(join(tmpdir(), "autocode-config-display-"))
     const previous = process.env.OPENCODE_CONFIG_DIR
     try {
@@ -22,11 +22,9 @@ test.serial("require private permissions, including aliases", async (): Promise<
         expect(await readConfigForDisplay(alias, read)).toBe(contents)
         expect(unsafeReads).toBe(1)
         await chmod(file, 0o644)
-        const denied = await readConfigForDisplay(alias, read).catch((error: unknown): unknown => error)
-        expect(denied).toMatchObject({ code: "denied" })
-        expect(String(denied)).not.toContain(secret)
+        expect(await readConfigForDisplay(alias, read)).toBe(contents)
         expect(unsafeReads).toBe(2)
-        await expect(validateConfigWrite(file, contents)).rejects.toMatchObject({ code: "denied" })
+        await expect(validateConfigWrite(file, contents)).resolves.toBeUndefined()
         const ordinary = JSON.stringify({ autocode: { credentials: { provider: "text" } } })
         await writeFile(file, ordinary)
         expect(await readConfigForDisplay(alias, read)).toBe(ordinary)

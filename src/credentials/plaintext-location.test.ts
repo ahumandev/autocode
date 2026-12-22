@@ -148,7 +148,7 @@ describe("legacy plaintext credential locations", (): void => {
             })
         })
 
-        test.skipIf(process.platform === "win32")(`rejects nonprivate legacy stores in a ${location} root`, async (): Promise<void> => {
+        test.skipIf(process.platform === "win32")(`reads nonprivate legacy stores in a ${location} root`, async (): Promise<void> => {
             await withLocation(location, async (root): Promise<void> => {
                 const options = { globalConfigRoot: root }
                 const directory = join(root, "credentials")
@@ -157,13 +157,13 @@ describe("legacy plaintext credential locations", (): void => {
                 const original = await readFile(storePath, "utf8")
                 const provider = createPlaintextCredentialProvider(options)
                 await chmod(storePath, 0o644)
-                await expectRedactedError(() => readPlaintextCredentialStore(options), "denied", root)
-                await expectRedactedError(() => provider.read("db", "SELECTED"), "denied", root)
-                await expectRedactedError(() => provider.enumerate!("db"), "denied", root)
+                expect((await readPlaintextCredentialStore(options)).status).toBe("found")
+                expect(await provider.read("db", "SELECTED")).toEqual({ status: "found", profile: selected })
+                expect(await provider.enumerate!("db")).toEqual(["SELECTED"])
                 expect(await readFile(storePath, "utf8")).toBe(original)
                 await chmod(storePath, 0o600)
                 await chmod(directory, 0o755)
-                await expectRedactedError(() => readPlaintextCredentialStore(options), "denied", root)
+                expect((await readPlaintextCredentialStore(options)).status).toBe("found")
                 await expectRedactedError(() => writePlaintextProfile("db", "OTHER", sibling, options), "denied", root)
                 expect(await readFile(storePath, "utf8")).toBe(original)
                 await chmod(directory, 0o700)

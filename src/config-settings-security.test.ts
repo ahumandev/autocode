@@ -34,17 +34,13 @@ describe.skipIf(process.platform !== "linux")("settings and global credential co
             if (!privateGlobal?.revision) throw new Error("Missing private settings revision")
 
             await chmod(file, 0o644)
-            const unsafeSnapshot = await readSettings({})
-            const unsafeGlobal = unsafeSnapshot.scopes.find((scope): boolean => scope.roles.includes("global"))
-            expect(unsafeGlobal?.state).toBe("unreadable")
-            expect(unsafeGlobal?.revision).toBeNull()
-            expect(JSON.stringify(unsafeSnapshot)).not.toContain(secret)
+            const sharedSnapshot = await readSettings({})
+            const sharedGlobal = sharedSnapshot.scopes.find((scope): boolean => scope.roles.includes("global"))
+            expect(sharedGlobal?.state).toBe("valid")
+            expect(sharedGlobal?.revision).toBe(privateGlobal.revision)
+            expect(JSON.stringify(sharedSnapshot)).not.toContain(secret)
             const update = { scopeId: privateGlobal.id, revision: privateGlobal.revision,
                 patches: [{ op: "set" as const, path: ["autocode", "memory", "directory"], value: "after" }] }
-            await expect(updateSettings({}, update)).rejects.toMatchObject({ code: "io_error" })
-            expect(await readFile(file, "utf8")).toContain(secret)
-
-            await chmod(file, 0o600)
             const result = await updateSettings({}, update)
             expect(JSON.stringify(result)).not.toContain(secret)
             expect(result.scopes.find((scope): boolean => scope.roles.includes("global"))?.state).toBe("valid")
@@ -52,7 +48,7 @@ describe.skipIf(process.platform !== "linux")("settings and global credential co
                 memory: { directory: "after" },
                 credentials: { provider: "text", text: { db: { PROFILE: { connection: secret } } } },
             } })
-            expect((await stat(file)).mode & 0o777).toBe(0o600)
+            expect((await stat(file)).mode & 0o777).toBe(0o644)
         } finally {
             if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
             else process.env.OPENCODE_CONFIG_DIR = previous

@@ -25,6 +25,7 @@ import { createAutocodeSshConfigEditTool } from "./autocode_ssh_config_edit"
 import { createAutocodeSshConfigRemoveTool } from "./autocode_ssh_config_remove"
 import { createAutocodeDbSchemasTool, createAutocodeDbTableReadTool, createAutocodeDbTableTool, createAutocodeDbTablesTool } from "./autocode_db"
 import { createAutocodeDependenciesTool } from "./autocode_dependencies"
+import { createAutocodeAutochamberInstallTool } from "./autocode_autochamber_install"
 import { createAutocodeYoutubeTranscribeTool } from "./autocode_youtube_transcribe"
 import { createGitTools } from "./git"
 import { createAutocodeJobListTool } from "./autocode_job_list"
@@ -84,6 +85,7 @@ export function createTools(
     return {
         ...createGitTools(),
         ...sandboxTools,
+        autocode_autochamber_install: createAutocodeAutochamberInstallTool(),
         autocode_concept_create: createAutocodeConceptCreateTool(client),
         autocode_concept_list: createAutocodeConceptListTool(),
         autocode_concept_read: createAutocodeConceptReadTool(client),

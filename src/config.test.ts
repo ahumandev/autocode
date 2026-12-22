@@ -1059,7 +1059,7 @@ describe("credential config policy", () => {
         expect(parseGlobalCredentialProfiles(raw).text?.db?.PROFILE).toEqual({ connection: "db,}", password: "secret,]" })
     })
 
-    test.skipIf(process.platform === "win32")("rejects unsafe global files and hides malformed candidate contents", async (): Promise<void> => {
+    test.skipIf(process.platform === "win32")("accepts shared global files and hides malformed candidate contents", async (): Promise<void> => {
         await withCredentialFixture(async (project: string): Promise<void> => {
             const path = globalAutocodeConfigPath()
             writeFileSync(path, `{"autocode":{"credentials":{"text":"${canary}"`, { mode: 0o600 })
@@ -1070,12 +1070,10 @@ describe("credential config policy", () => {
                 text: { db: { PROFILE: { connection: canary } } },
             } } }))
             chmodSync(path, 0o644)
-            const unsafe = await loadAutocodeConfigDetails({ worktree: project, directory: project })
-            expect(unsafe.failure?.kind).toBe("unreadable")
-            expect(JSON.stringify(unsafe)).not.toContain(canary)
-            const error = await loadAutocodeConfig(project, project).catch((reason: unknown): unknown => reason)
-            expect(String(error)).not.toContain(canary)
-            expect(error).toBeInstanceOf(Error)
+            const shared = await loadAutocodeConfigDetails({ worktree: project, directory: project })
+            expect(shared.failure).toBeUndefined()
+            expect(JSON.stringify(shared)).not.toContain(canary)
+            expect((await loadAutocodeConfig(project, project)).credentials.provider).toBeDefined()
         })
     })
 

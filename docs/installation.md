@@ -317,6 +317,16 @@ Verify setup:
 2. Restart OpenCode.
 3. Ask OpenCode to run a web search.
 
+## Manual AutoChamber installation
+
+If `/autocode-install` fails, install AutoChamber from the npm package without a source checkout:
+
+1. On the OpenChamber host, find the npm package's `node_modules` directory. For a local installation, run `npm root` from the project directory where `@ahumandev/autocode` was installed; the result depends on the current directory. For a global installation, run `npm root -g`. An OpenCode-managed npm cache may be elsewhere: locate its installed package, or explicitly install it with `npm install -g @ahumandev/autocode` and use `npm root -g`. Alternatively, install it with `npm install @ahumandev/autocode` in a persistent local project directory and run `npm root` there.
+2. Append `@ahumandev/autocode/dist/autochamber` to the printed directory, using the host's path separator. If locating the package directly, use its `dist/autochamber` folder. Use the full path as the folder selection; paths containing spaces do not need shell quoting when selected in the UI. The folder must remain in place and accessible to the OpenChamber host.
+3. In OpenChamber, select **Settings → Extensions → Folder, ZIP, or URL → Add**, choose that folder, and approve requested permissions. See the [OpenChamber extension instructions](https://docs.openchamber.dev/extensions/). Enterprise policy may block installation or approval.
+
+After upgrading the npm package, locate the folder again and reselect it in OpenChamber if needed; approve any requested permissions.
+
 ## Uninstall AutoCode
 
 Run `opencode plugin remove @ahumandev/autocode@latest`, or remove only its entry from the global OpenCode `plugins` array, then restart OpenCode. Do not delete unrelated plugins or settings.

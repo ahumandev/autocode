@@ -86,6 +86,8 @@ Place all profile fields under `autocode.credentials.text.<kind>.<id>`:
 }
 ```
 
+For an explicitly trusted local experimental PostgreSQL server known not to support TLS, use `sslmode=disable` in the connection string. This disables TLS, exposing credentials and data to network observers. Prefer TLS for remote connections.
+
 Existing profiles in the legacy secure profile store at `<config-root>/credentials/profiles.json` remain readable. Do not edit that store manually or bypass its permissions.
 
 ### Windows provider

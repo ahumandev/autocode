@@ -138,6 +138,7 @@ describe("agent policies", () => {
         expect(permissionEffect(assist, "subagent", "auto-feature")).toBe("deny")
         expect(permissionEffect(assist, "external_directory", "/unconfigured/file.md")).toBe("ask")
         expect(permissionEffect(agents["execute-os"]?.permissions, "shell", "*")).toBe("allow")
+        expect(permissionEffect(agents["execute-os"]?.permissions, "autocode_autochamber_install", "*")).toBe("allow")
         expect(assist?.some((rule) => rule.action === "task" || rule.action === "bash")).toBe(false)
     })
 

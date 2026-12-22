@@ -1,6 +1,6 @@
 import { tool } from "@opencode-ai/plugin"
 import { createRuntimeCredentialResolver } from "@/credentials/runtime"
-import type { CredentialResolver } from "@/credentials/types"
+import { CredentialError, type CredentialResolver } from "@/credentials/types"
 import {
     buildReadOnlySelectQuery,
     defaultDbClientFactory,
@@ -11,6 +11,7 @@ import {
     readDbTableMetadata,
     readDbTables,
     resolveDbSchema,
+    sanitizeCredentialError,
     sanitizeDbError,
     type DbAdapter,
     type DbClient,
@@ -52,8 +53,8 @@ async function withClient<T>(action: string, deps: Required<DbDeps>, dbKey: stri
         succeeded = true
     }
     catch (error) {
-        const sanitizedError = config ? sanitizeDbError(error, config) : new Error("Credential read failed.")
-        if (isRetryableDbError(sanitizedError)) {
+        const sanitizedError = config ? sanitizeDbError(error, config) : sanitizeCredentialError(error) ?? new Error("Credential read failed.")
+        if (!(sanitizedError instanceof CredentialError) && isRetryableDbError(sanitizedError)) {
             response = createRetryResponse(action, retryMessage(sanitizedError), RETRY_INSTRUCTION)
         }
         else {

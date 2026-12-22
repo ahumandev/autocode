@@ -1,6 +1,6 @@
 import { describe, beforeEach, expect, mock, test } from "bun:test"
 import type { ToolContext } from "@opencode-ai/plugin"
-import type { CredentialKind, CredentialResolver, DbCredentialProfile, ResolvedCredentialProfile } from "@/credentials/types"
+import { CredentialError, type CredentialKind, type CredentialResolver, type DbCredentialProfile, type ResolvedCredentialProfile } from "@/credentials/types"
 import { createNoopAsk } from "./test_context"
 import {
     buildReadOnlySelectQuery,
@@ -455,6 +455,25 @@ describe("autocode_db tools", () => {
         ]))
         expect(calls).toEqual([{ kind: "db", id: "REPORTING" }])
         expect(client.close).toHaveBeenCalledTimes(1)
+    })
+
+    test.each([
+        "locked", "denied", "invalid", "unsafe_location", "too_large",
+        "failed", "missing", "incomplete", "unavailable", "unsupported",
+    ] as const)("reports sanitized credential %s errors", async (code): Promise<void> => {
+        const failure = new CredentialError(code)
+        failure.message = "SECRET_RESOLVER_MESSAGE"
+        failure.name = "SECRET_RESOLVER_NAME"
+        const { calls, credentialResolver } = createFakeCredentialResolver(failure)
+        const clientFactory = mock(async (): Promise<DbClient> => { throw new Error("Unexpected client creation") })
+        const tool = createAutocodeDbTablesTool({ clientFactory, credentialResolver })
+
+        const result = await tool.execute({ db_key: "reporting", schema: "public" }, createToolContext())
+
+        expect(parseToolResult(result)).toEqual(parseToolResult(createAbortResponse("list database tables", new CredentialError(code))))
+        expect(result).not.toContain("SECRET_RESOLVER")
+        expect(calls).toEqual([{ kind: "db", id: "REPORTING" }])
+        expect(clientFactory).not.toHaveBeenCalled()
     })
 
     test("aborts invalid db_key and invalid credential config without creating clients or leaking secrets", async (): Promise<void> => {

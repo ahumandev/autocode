@@ -748,6 +748,7 @@ function createBaseAgents(capabilities: PlatformCapabilities, projectContext: Ag
             permission: {
                 "*": "deny",
                 "autocode_config_*": "allow",
+                autocode_autochamber_install: "allow",
                 autocode_dependencies: "allow",
                 autocode_process_kill: "allow",
                 edit: "allow",

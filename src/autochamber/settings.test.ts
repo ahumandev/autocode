@@ -346,7 +346,7 @@ describe("shared config loader filesystem integration", () => {
         expect(result.scopes.find((scope): boolean => scope.file === file)?.revision).not.toBe(selected?.revision)
     })
 
-    test.serial("rejects stale revisions and unsafe permissions for secret-bearing settings", async () => {
+    test.serial("rejects stale revisions and accepts shared permissions for secret-bearing settings", async () => {
         if (process.platform === "win32") return
         const file = join(global, "autocode.jsonc")
         const raw = '{ "autocode": { "credentials": { "provider": "text", "text": { "rest": { "API": { "authorization": "first-canary" } } } } } }\n'
@@ -363,10 +363,10 @@ describe("shared config loader filesystem integration", () => {
         const current = (await readSettings(context)).scopes.find((scope): boolean => scope.file === file)
         if (!current?.revision) throw new Error("Missing refreshed revision")
         chmodSync(file, 0o644)
-        await expect(updateSettings(context, { ...input, revision: current.revision })).rejects.toMatchObject({ code: "io_error" })
-        const denied = await readSettings(context)
-        expect(denied.scopes.find((scope): boolean => scope.file === file)?.revision).toBeNull()
-        expect(JSON.stringify(denied)).not.toContain("second-canary")
+        await expect(updateSettings(context, { ...input, revision: current.revision })).resolves.toBeDefined()
+        const updated = await readSettings(context)
+        expect(updated.scopes.find((scope): boolean => scope.file === file)?.revision).toBeTruthy()
+        expect(JSON.stringify(updated)).not.toContain("second-canary")
         expect(readFileSync(file, "utf8")).toContain("second-canary")
     })
 

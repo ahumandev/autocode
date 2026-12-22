@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createRuntimeCredentialResolver } from "./runtime"
 import { PLAINTEXT_CREDENTIAL_WARNING, type CredentialKind } from "./types"
+import { loadDbConfig } from "../utils/db"
 
 const SECRET = "configured-text-secret-canary"
 const profiles = {
@@ -29,6 +30,21 @@ async function writeConfig(root: string, credentials: unknown, mode: number = 0o
 }
 
 describe.skipIf(process.platform !== "linux")("global text credential profiles", (): void => {
+    test("loads a local PostgreSQL profile with explicit plaintext transport", async (): Promise<void> => {
+        await withRoot(async (root): Promise<void> => {
+            const connection = "jdbc:postgresql://127.0.0.1:5432/test?sslmode=disable"
+            await writeConfig(root, { provider: "text", text: { db: {
+                LOCAL: { connection, username: "test_user", password: "synthetic_password" },
+            } } })
+            const resolver = createRuntimeCredentialResolver({ provider: "text", globalConfigRoot: root, warn: (): void => {} })
+            const config = await loadDbConfig("local", resolver)
+            expect(config.adapter).toBe("postgres")
+            expect(config.connection).toBe(connection.slice("jdbc:".length))
+            expect(config.username).toBe("test_user")
+            expect(config.password).toBe("synthetic_password")
+        })
+    })
+
     for (const location of ["git", "workspace"] as const) {
         test(`resolves and enumerates configured text profiles in a ${location} root`, async (): Promise<void> => {
             await withRoot(async (temp): Promise<void> => {
@@ -107,7 +123,7 @@ describe.skipIf(process.platform !== "linux")("global text credential profiles",
             expect((await resolver.resolve("rest", "inherited")).profile).toEqual({ authorization: SECRET })
             expect((await resolver.enumerate?.("rest"))?.ids).toEqual(["API", "INHERITED"])
             await chmod(join(directory, ".opencode", "autocode.jsonc"), 0o644)
-            await expect(resolver.resolve("rest", "api")).rejects.toMatchObject({ code: "denied" })
+            expect((await resolver.resolve("rest", "api")).profile).toEqual({ authorization: "nested" })
             await rm(join(directory, ".opencode", "autocode.jsonc"))
             expect((await resolver.resolve("rest", "api")).profile).toEqual({ authorization: "worktree" })
             await rm(join(worktree, ".opencode", "autocode.jsonc"))
@@ -127,13 +143,11 @@ describe.skipIf(process.platform !== "linux")("global text credential profiles",
         })
     })
 
-    test("rejects unsafe and malformed configuration without exposing secrets", async (): Promise<void> => {
+    test("accepts non-private config and rejects malformed configuration without exposing secrets", async (): Promise<void> => {
         await withRoot(async (root): Promise<void> => {
             const resolver = createRuntimeCredentialResolver({ provider: "text", globalConfigRoot: root, warn: (): void => {} })
             await writeConfig(root, { text: { db: { PROFILE: profiles.db } } }, 0o644)
-            const denied = await resolver.resolve("db", "profile").catch((error: unknown): unknown => error)
-            expect(denied).toMatchObject({ code: "denied" })
-            expect(String(denied)).not.toContain(SECRET)
+            expect((await resolver.resolve("db", "profile")).profile).toEqual(profiles.db)
             await writeConfig(root, { text: { db: { PROFILE: { wrong: SECRET } } } })
             const invalid = await resolver.resolve("db", "profile").catch((error: unknown): unknown => error)
             expect(invalid).toMatchObject({ code: "invalid" })
