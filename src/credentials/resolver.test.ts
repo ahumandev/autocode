@@ -95,6 +95,26 @@ async function expectNativeFailure(
     return error
 }
 
+describe("explicit native credential policy", (): void => {
+    for (const [policy, platform] of [["windows", "win32"], ["linux", "linux"]] as const) {
+        test(`${policy} never reads or enumerates text profiles`, async (): Promise<void> => {
+            const native: CredentialProvider = {
+                read: mock(async (): Promise<CredentialReadResult> => ({ status: "missing" })),
+                enumerate: mock(async (): Promise<string[]> => []),
+            }
+            const text: CredentialProvider = {
+                read: mock(async (): Promise<CredentialReadResult> => ({ status: "found", profile: profiles.rest })),
+                enumerate: mock(async (): Promise<string[]> => [NORMALIZED_ID]),
+            }
+            const resolver = createResolver({ provider: policy, platform, providers: { [policy]: native, text } })
+            await expectCredentialError((): Promise<unknown> => resolver.resolve("rest", PROFILE_ID), "missing")
+            expect(await resolver.enumerate?.("rest")).toEqual({ ids: [], unavailableProviders: [] })
+            expect(text.read).not.toHaveBeenCalled()
+            expect(text.enumerate).not.toHaveBeenCalled()
+        })
+    }
+})
+
 describe("credential resolver on Windows", (): void => {
     describe("whole-profile selection", (): void => {
         const policies: (CredentialProviderPolicy | undefined)[] = [undefined, "auto"]

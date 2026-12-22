@@ -851,9 +851,6 @@ describe("credential config policy", () => {
     const ignoredSources: [string, () => string][] = [
         ["global opencode.json", (): string => globalOpencodeConfigPath("json")],
         ["global opencode.jsonc", (): string => globalOpencodeConfigPath("jsonc")],
-        ["worktree autocode.jsonc", (): string => localAutocodeConfigPath(worktree)],
-        ["ancestor autocode.jsonc", (): string => localAutocodeConfigPath(ancestor)],
-        ["directory autocode.jsonc", (): string => localAutocodeConfigPath(directory)],
         ["worktree opencode.json", (): string => localOpencodeConfigPath(worktree, "json")],
         ["worktree opencode.jsonc", (): string => localOpencodeConfigPath(worktree, "jsonc")],
         ["ancestor opencode.json", (): string => localOpencodeConfigPath(ancestor, "json")],
@@ -1023,10 +1020,6 @@ describe("credential config policy", () => {
                 expect(statSync(resolveOpenCodePaths().globalConfigRoot).mode & 0o777).toBe(0o700)
                 expect(statSync(path).mode & 0o777).toBe(0o600)
             }
-            mkdirSync(join(project, ".opencode"))
-            writeFileSync(localAutocodeConfigPath(project), JSON.stringify({
-                autocode: { credentials: { provider: "invalid", text: { db: { PROFILE: { wrong: "local" } } } } },
-            }))
             const details = await loadAutocodeConfigDetails({ worktree: project, directory: project })
             expect(details.config?.credentials).toEqual({ provider: "text" })
             expect(JSON.stringify(details)).not.toContain(canary)
@@ -1086,16 +1079,20 @@ describe("credential config policy", () => {
         })
     })
 
-    test("global credentials override bundled defaults while local policies remain ignored", async (): Promise<void> => {
-        const local = JSON.stringify({ credentials: { provider: "linux" }, autocode: { credentials: { provider: "invalid" } } })
+    test("local credential policies override global policy in configuration order", async (): Promise<void> => {
         const files = {
             [globalAutocodeConfigPath()]: JSON.stringify({ autocode: { credentials: { provider: "windows" } } }),
-            [localAutocodeConfigPath(directory)]: local,
+            [localAutocodeConfigPath(worktree)]: JSON.stringify({ autocode: { credentials: { provider: "linux" } } }),
+            [localAutocodeConfigPath(directory)]: JSON.stringify({ credentials: { provider: "linux" }, autocode: { credentials: { provider: "text" } } }),
         }
-        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual({ provider: "windows" })
-
-        files[globalAutocodeConfigPath()] = JSON.stringify({ autocode: { credentials: {} } })
-        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual(defaultAutocodeConfig.autocode.credentials)
+        expect((await loadAutocodeConfig(worktree, worktree, makeFs(files))).credentials).toEqual({ provider: "linux" })
+        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual({ provider: "text" })
+        files[localAutocodeConfigPath(directory)] = JSON.stringify({ autocode: { credentials: {} } })
+        expect((await loadAutocodeConfig(worktree, directory, makeFs(files))).credentials).toEqual({ provider: "linux" })
+        files[localAutocodeConfigPath(directory)] = JSON.stringify({ autocode: { credentials: { provider: canary } } })
+        const error = await loadAutocodeConfig(worktree, directory, makeFs(files)).catch((reason: unknown): unknown => reason)
+        expect(error).toBeInstanceOf(Error)
+        expect(String(error)).not.toContain(canary)
     })
 
     test.each([...providers])("loadAutocodeConfig accepts nested global provider %s with JSONC comments and trailing commas", async (provider: (typeof providers)[number]): Promise<void> => {
@@ -1326,7 +1323,6 @@ describe("credential config policy", () => {
                         autocode: provider === undefined ? {} : { credentials: { provider } },
                         [canary]: canary,
                     }),
-                    [localAutocodeConfigPath(directory)]: JSON.stringify({ credentials: { provider: "plaintext" }, autocode: { credentials: { provider: "plaintext" } } }),
                 }))
                 expect(result.credentials).toEqual({ provider: provider ?? legacyProvider })
             }

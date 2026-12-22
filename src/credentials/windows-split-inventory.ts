@@ -39,7 +39,7 @@ export async function inventoryWindowsSplitProfiles(pin: Readonly<WindowsProfile
             if (actual.sid !== snapshot.sid || actual.authenticationId !== snapshot.authenticationId) throw new CredentialError("denied")
         }
         await assertPin()
-        const revision = await configWriter.readConfigProfileRevision(snapshot)
+        const revision = await configWriter.readConfigProfileRevision(snapshot, "native")
         const metadata = await readWindowsMetadata(undefined, snapshot)
         const legacy = createWindowsRuntimeLegacyProvider(snapshot)
         if (legacy.enumerate === undefined) throw new CredentialError("unsupported")
@@ -78,7 +78,7 @@ export async function inventoryWindowsSplitProfiles(pin: Readonly<WindowsProfile
             if (pair.status === "unavailable") throw new CredentialError("unavailable")
             if ((pair.status === "found" ? pair.stamp : "missing") !== item.nativeStamp) return { status: "drift" }
         }
-        if (await configWriter.readConfigProfileRevision(snapshot) !== revision) return { status: "drift" }
+        if (await configWriter.readConfigProfileRevision(snapshot, "native") !== revision) return { status: "drift" }
         await assertPin()
         const result = { status: "ok", profiles } as unknown as Extract<WindowsSplitInventory, { status: "ok" }>
         Object.defineProperty(result, "configRevision", { value: revision, enumerable: false })

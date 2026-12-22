@@ -13,12 +13,15 @@ import { createWindowsRuntimeProvider } from "./windows-runtime"
 export interface RuntimeCredentialResolverOptions {
     provider?: "auto" | CredentialProviderName
     globalConfigRoot?: string
+    worktree?: string
+    directory?: string
     warn?: (message: string) => void
 }
 
 export function createRuntimeCredentialResolver(options?: RuntimeCredentialResolverOptions): CredentialResolver {
     const providers: Partial<Record<CredentialProviderName, CredentialProvider>> = {
-        text: createPlaintextCredentialProvider({ globalConfigRoot: options?.globalConfigRoot }),
+        text: createPlaintextCredentialProvider({ globalConfigRoot: options?.globalConfigRoot,
+            worktree: options?.worktree, directory: options?.directory }),
     }
     if (process.platform === "win32") {
         providers.windows = createWindowsRuntimeProvider(options?.globalConfigRoot)

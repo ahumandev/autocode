@@ -134,14 +134,22 @@ describe("credential profile compact rows", () => {
         }
     }
 
-    test("explains target storage and unavailable legacy integration", async () => {
+    test("omits static storage notices while preserving provider errors", async () => {
         const root = new FakeElement()
-        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        const service = transport([])
+        service.readProfiles = async () => ({ ok: true, value: {
+            profiles: [], writable: false, issues: [{ code: "provider-unavailable" }], plaintextDisposition: "unknown", policy: "text",
+            providers: [{ provider: "text", supported: true, writable: false, issues: [{ code: "provider-unavailable" }] }],
+        } })
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
         await dispose.settled()
-        expect(find(root, (node): boolean => node.textContent.includes("autocode.credentials.<provider>.<kind>.<profile>.<field>"))).toBeDefined()
-        expect(find(root, (node): boolean => node.textContent.includes("Windows stores username and password in a Generic Credential"))).toBeDefined()
-        expect(find(root, (node): boolean => node.textContent.includes("Linux stores complete profiles in Secret Service"))).toBeDefined()
-        expect(find(root, (node): boolean => node.textContent.includes("Windows writes update native credentials and config separately; changes are not atomic."))).toBeDefined()
+        for (const text of ["autocode.credentials.<provider>.<kind>.<profile>.<field>",
+            "Windows stores username and password in a Generic Credential", "Linux stores complete profiles in Secret Service",
+            "Windows writes update native credentials and config separately; changes are not atomic.",
+            "Text profiles use the selected global or worktree scope"]) {
+            expect(find(root, (node): boolean => node.textContent.includes(text))).toBeUndefined()
+        }
+        expect(find(root, (node): boolean => node.textContent === "Credential provider is unavailable.")).toBeDefined()
         dispose()
     })
 
@@ -505,6 +513,99 @@ describe("credential profile compact rows", () => {
         expect(find(root, (node): boolean => node.tag === "form")).toBeDefined()
         expect(writes).toHaveLength(0)
         dispose()
+    })
+
+    test.each(["text", "windows", "linux"] as const)("DB %s provider shows connection and masks passwords only for native providers", async (provider) => {
+        const drafts = new Map<string, ProfileDraft>()
+        const service = transport([])
+        service.readProfiles = async () => ({ ok: true, value: {
+            writable: true, issues: [], plaintextDisposition: "unknown", policy: "auto", createDestination: provider,
+            providers: [
+                { provider, supported: true, writable: true, issues: [] },
+                ...(provider === "text" ? [{ provider: "windows" as const, supported: true, writable: true, issues: [] }]
+                    : [{ provider: "text" as const, supported: true, writable: true, issues: [] }]),
+            ],
+            profiles: [{
+                kind: "db", id: "EXISTING", provider: provider === "text" ? "windows" : "text", writable: true,
+                revision: "rev", issues: [], fields: { connection: true, username: true, password: true },
+                values: { username: "user", connection: "mysql://user:embedded@localhost/db", password: "synthetic-stored" },
+            }],
+        } })
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service, drafts, "scope")
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "new")
+        const connection = required(root, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const password = required(root, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        expect(connection.type).toBe("text")
+        expect(password.type).toBe(provider === "text" ? "text" : "password")
+        expect(connection.dataset.autochamberPrivate).toBe("connection")
+        expect(password.dataset.autochamberPrivate).toBe("password")
+        connection.value = "mysql://localhost/db"
+        password.value = "synthetic-secret"
+        connection.trigger("input")
+        password.trigger("input")
+        selectId(root, "existing")
+        expect(connection.value).toBe("")
+        expect(password.value).toBe("")
+        const existingConnection = required(root, (node): boolean => node.attributes.get("aria-label") === "New Connection")
+        const existingPassword = required(root, (node): boolean => node.attributes.get("aria-label") === "New Password")
+        expect(existingConnection.type).toBe("text")
+        expect(existingPassword.type).toBe(provider === "text" ? "password" : "text")
+        expect(existingConnection.value).toBe("mysql://user:embedded@localhost/db")
+        expect(existingPassword.value).toBe(provider === "text" ? "" : "synthetic-stored")
+        for (const field of ["Connection", "Password"]) {
+            const action = required(root, (node): boolean => node.attributes.get("aria-label") === `Action for ${field}`)
+            action.value = "set"
+            action.trigger("change")
+        }
+        expect(existingConnection.disabled).toBe(false)
+        expect(existingPassword.disabled).toBe(false)
+        existingConnection.value = "mysql://localhost/other"
+        existingPassword.value = "another-secret"
+        dispose()
+        expect(existingConnection.value).toBe("")
+        expect(existingPassword.value).toBe("")
+        expect(JSON.stringify([...drafts.values()])).not.toContain("another-secret")
+        expect(JSON.stringify([...drafts.values()])).not.toContain("mysql://localhost/other")
+    })
+
+    test.each(["rest", "ssh"])("%s passwords remain masked with text provider", async (kind) => {
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, transport([]))
+        await dispose.settled()
+        selectKind(root, kind)
+        selectId(root, "new")
+        expect(required(root, (node): boolean => node.attributes.get("aria-label") === "New Password").type).toBe("password")
+        dispose()
+    })
+
+    test("displays and clears existing text DB values in read-only scope", async () => {
+        const service = transport([])
+        service.readProfiles = async () => ({ ok: true, value: {
+            writable: false, issues: [], plaintextDisposition: "unknown", policy: "text",
+            providers: [{ provider: "text", supported: true, writable: false, issues: [] }],
+            profiles: [{
+                kind: "db", id: "EXISTING", provider: "text", writable: false, issues: [],
+                fields: { connection: true, username: false, password: true },
+                values: { connection: "postgres://localhost/db", password: "synthetic-secret" },
+            }],
+        } })
+        const root = new FakeElement()
+        const dispose = mountProfiles(root as unknown as HTMLElement, service)
+        await dispose.settled()
+        selectKind(root, "db")
+        selectId(root, "existing")
+        const connection = required(root, (node): boolean => node.attributes.get("aria-label") === "Connection")
+        const password = required(root, (node): boolean => node.attributes.get("aria-label") === "Password")
+        expect(connection.value).toBe("postgres://localhost/db")
+        expect(password.value).toBe("synthetic-secret")
+        expect(connection.dataset.autochamberPrivate).toBe("connection")
+        expect(password.dataset.autochamberPrivate).toBe("password")
+        dispose()
+        expect(connection.value).toBe("")
+        expect(password.value).toBe("")
     })
 
     test("DB create reports each invalid field without clearing values and accepts corrections", async () => {

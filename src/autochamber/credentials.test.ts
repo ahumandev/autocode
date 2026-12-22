@@ -5,7 +5,7 @@ import { EventEmitter } from "node:events"
 import type { OpencodeClient } from "@opencode-ai/sdk"
 import { createCredentialResolver } from "../credentials/resolver"
 import { LinuxProfilePartialError, type LinuxProfileWriteGuard } from "../credentials/linux"
-import type { CredentialKind, CredentialProvider, CredentialProviderPolicy, CredentialReadResult } from "../credentials/types"
+import { CredentialError, type CredentialKind, type CredentialProvider, type CredentialProviderPolicy, type CredentialReadResult } from "../credentials/types"
 import type { WindowsProfilePin } from "../credentials/windows"
 import { serializeCredentialEnvelope } from "../credentials/validation"
 import { createWindowsCredentialOperation, type CredentialChildDependencies } from "../credentials/windows-process"
@@ -212,7 +212,9 @@ describe("AutoChamber credential profiles", (): void => {
         expect(ssh?.values).toEqual({
             host: "server.example.test", username: USER, port: "2222", keyfile: "/keys/id", agent: "agent-socket",
         })
-        expect(listing.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({ username: "private-db-user" })
+        expect(listing.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({
+            connection: "postgres://private/database", username: "private-db-user",
+        })
         expect(listing.profiles.find((profile): boolean => profile.kind === "rest")?.values).toBeUndefined()
         expect(JSON.stringify(listing)).not.toContain(SECRET)
     })
@@ -296,6 +298,60 @@ describe("AutoChamber credential profiles", (): void => {
             writePlaintextAtomic: async (): Promise<void> => {},
         })
         expect(success(await service.listCredentialProfiles()).createDestination).toBeUndefined()
+    })
+
+    test("logs only allowlisted inventory error categories and fails closed", async (): Promise<void> => {
+        const denied = new CredentialError("denied")
+        denied.message = SECRET
+        denied.stack = USER
+        Object.assign(denied, { profile: "PROFILE_CANARY", config: "CONFIG_CANARY" })
+        const invalidCode = new CredentialError("failed")
+        Object.defineProperty(invalidCode, "code", { value: SECRET })
+        const getterCode = new CredentialError("failed")
+        Object.defineProperty(getterCode, "code", { get: (): never => { throw new Error(SECRET) } })
+        const revoked = Proxy.revocable({}, {})
+        revoked.revoke()
+        const warnings: unknown[][] = []
+        const originalWarn = console.warn
+        console.warn = (...args: unknown[]): void => { warnings.push(args) }
+        try {
+            for (const [error, category] of [
+                [denied, "denied"], [new CredentialError("too_large"), "too_large"],
+                [invalidCode, "unknown"], [getterCode, "unknown"], [revoked.proxy, "unknown"],
+                [new Error(SECRET), "unknown"],
+            ] as const) {
+                let writes = 0
+                const service = createCredentialProfileService({
+                    platform: "linux",
+                    loadPolicy: async (): Promise<CredentialProviderPolicy> => "text",
+                    createProvider: async (): Promise<CredentialProvider> => ({
+                        enumerate: async (kind): Promise<string[]> => {
+                            if (kind === "db") return ["PROFILE_CANARY"]
+                            throw error
+                        },
+                        read: async () => ({ status: "missing" }),
+                    }),
+                    writePlaintextAtomic: async (): Promise<void> => { writes++ },
+                })
+                const listing = success(await service.listCredentialProfiles())
+                expect(listing.profiles).toEqual([])
+                expect(listing.createDestination).toBeUndefined()
+                expect(listing.providers.find((item): boolean => item.provider === "text")).toMatchObject({
+                    unavailable: true, truncated: category === "too_large",
+                })
+                expectFailure(await service.createCredentialProfile({
+                    kind: "rest", id: "PROFILE_CANARY", provider: "text",
+                    fields: { authorization: SECRET }, confirmPlaintext: true,
+                }), "provider_unavailable")
+                expect(writes).toBe(0)
+                expect(warnings.splice(0)).toEqual([
+                    [`autocode: credential inventory text failed: ${category}`],
+                    [`autocode: credential inventory text failed: ${category}`],
+                ])
+            }
+        } finally {
+            console.warn = originalWarn
+        }
     })
 
     test("reports supported native storage even when Windows identity is unavailable", async (): Promise<void> => {
@@ -387,13 +443,18 @@ describe("AutoChamber credential profiles", (): void => {
         expect((await f.resolver.resolve("ssh", " dev-West ")).profile).toEqual(ssh)
         expect((await f.resolver.resolve("db", " main_db ")).profile).toEqual(db)
         expect((await f.resolver.resolve("rest", " api ")).profile).toEqual(rest)
-        const list = success(await f.service.listCredentialProfiles())
+        const listed = await f.service.listCredentialProfiles()
+        if (!listed.ok) throw new Error("Profile listing unavailable")
+        const list = listed.data
         expect(list.profiles).toHaveLength(3)
-        for (const surface of [results, list]) {
+        for (const surface of [results, list.profiles.filter((profile): boolean => profile.kind !== "db")]) {
             const text = JSON.stringify(surface)
             expect(text).not.toContain(SECRET)
             expect(text).not.toContain('"fields"')
         }
+        expect(list.profiles.find((profile): boolean => profile.kind === "db")?.values).toEqual({
+            connection: db.connection, username: db.username, password: db.password,
+        })
         expect(results[0].values).toEqual({
             host: ssh.host, username: USER, port: "2200", keyfile: "/fixture/key", agent: "fixture-agent",
         })
@@ -439,15 +500,29 @@ describe("AutoChamber credential profiles", (): void => {
         expect(JSON.stringify(successOutput)).not.toContain(USER)
     })
 
-    test("never returns embedded DB connection credentials in profile summaries", async (): Promise<void> => {
+    test("displays DB connection values, including embedded credentials, in profile listings", async (): Promise<void> => {
         const f = fixture()
         const connection = `postgres://user:${SECRET}@localhost/example`
         const created = await create(f, "db", "embedded", { connection })
         expect(created.configured.connection).toBe(true)
         expect(JSON.stringify(created)).not.toContain(connection)
-        const listing = success(await f.service.listCredentialProfiles())
-        expect(listing.profiles[0].configured.connection).toBe(true)
-        expect(JSON.stringify(listing)).not.toContain(SECRET)
+        const listing = await f.service.listCredentialProfiles()
+        if (!listing.ok) throw new Error("Profile listing unavailable")
+        expect(listing.data.profiles[0].configured.connection).toBe(true)
+        expect(listing.data.profiles[0].values?.connection).toBe(connection)
+    })
+
+    test.each([
+        { platform: "win32" as const, provider: "windows" as const },
+        { platform: "linux" as const, provider: "linux" as const },
+    ])("displays native DB connections without standalone passwords for $provider", async ({ platform, provider }): Promise<void> => {
+        const f = fixture(platform, provider, undefined, true)
+        const connection = `postgres://user:${SECRET}@localhost/example`
+        f.stores[provider].set("db/DATABASE", { connection, password: "standalone-secret" })
+        const listing = await f.service.listCredentialProfiles()
+        if (!listing.ok) throw new Error("Profile listing unavailable")
+        expect(listing.data.profiles[0].values).toEqual({ connection })
+        expect(JSON.stringify(listing)).not.toContain("standalone-secret")
     })
 
     test("REST profiles supply authorization, Basic auth and explicit header override", async (): Promise<void> => {

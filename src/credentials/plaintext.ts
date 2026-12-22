@@ -5,7 +5,7 @@ import { posix, win32 } from "node:path"
 import { TextDecoder, types } from "node:util"
 import { normalizeEnvKey } from "../utils/envkey"
 import { resolveOpenCodePaths } from "../utils/paths"
-import { inspectCredentialProfilePresence, parseGlobalCredentialProfiles } from "../config"
+import { enumerateAutocodeConfigCandidates, inspectCredentialProfilePresence, parseGlobalCredentialProfiles } from "../config"
 import type { CredentialConfigProfiles } from "./config-profiles"
 import {
     CredentialError,
@@ -21,6 +21,8 @@ import { readSecureWindowsFile, type SecureWindowsFileReadResult } from "./windo
 export interface PlaintextCredentialOptions {
     globalConfigRoot?: string
     expectedSid?: string
+    worktree?: string
+    directory?: string
 }
 
 export const MAX_PLAINTEXT_STORE_BYTES = 1048576
@@ -125,12 +127,15 @@ function readOptions(options: PlaintextCredentialOptions | undefined): Plaintext
         return {}
     }
     const fields = copyDataObject(options)
-    if (Object.keys(fields).some((key: string): boolean => key !== "globalConfigRoot" && key !== "expectedSid")
+    if (Object.keys(fields).some((key: string): boolean => !["globalConfigRoot", "expectedSid", "worktree", "directory"].includes(key))
         || (fields.globalConfigRoot !== undefined && typeof fields.globalConfigRoot !== "string")
-        || (fields.expectedSid !== undefined && typeof fields.expectedSid !== "string")) {
+        || (fields.expectedSid !== undefined && typeof fields.expectedSid !== "string")
+        || (fields.worktree !== undefined && (typeof fields.worktree !== "string" || !path.isAbsolute(fields.worktree)))
+        || (fields.directory !== undefined && (typeof fields.directory !== "string" || !path.isAbsolute(fields.directory)))
+        || (fields.worktree === undefined) !== (fields.directory === undefined)) {
         throw new CredentialError("invalid")
     }
-    return { globalConfigRoot: fields.globalConfigRoot, expectedSid: fields.expectedSid }
+    return { globalConfigRoot: fields.globalConfigRoot, expectedSid: fields.expectedSid, worktree: fields.worktree, directory: fields.directory }
 }
 
 function assertCredentialKind(kind: unknown): asserts kind is CredentialKind {
@@ -317,18 +322,31 @@ async function assertSafeLocation(storePath: string): Promise<void> {
     }
 }
 
+function computePlaintextCredentialStorePath(options?: PlaintextCredentialOptions): string {
+    const settings = readOptions(options)
+    const root: unknown = settings.globalConfigRoot ?? resolveOpenCodePaths().globalConfigRoot
+    if (typeof root !== "string" || !root.isWellFormed() || root.includes("\0") || !path.isAbsolute(root)
+        || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(root))) {
+        throw new CredentialError("invalid")
+    }
+    const normalizedRoot = path.resolve(root)
+    assertSupportedPath(normalizedRoot)
+    const storePath = path.join(normalizedRoot, "credentials", "profiles.json")
+    assertSupportedPath(storePath)
+    return storePath
+}
+
+export async function resolveTextCredentialStorePath(options?: PlaintextCredentialOptions): Promise<string> {
+    try {
+        return computePlaintextCredentialStorePath(options)
+    } catch (error: unknown) {
+        throw sanitizePlaintextError(error)
+    }
+}
+
 export async function resolvePlaintextCredentialStorePath(options?: PlaintextCredentialOptions): Promise<string> {
     try {
-        const settings = readOptions(options)
-        const root: unknown = settings.globalConfigRoot ?? resolveOpenCodePaths().globalConfigRoot
-        if (typeof root !== "string" || !root.isWellFormed() || root.includes("\0") || !path.isAbsolute(root)
-            || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(root))) {
-            throw new CredentialError("invalid")
-        }
-        const normalizedRoot = path.resolve(root)
-        assertSupportedPath(normalizedRoot)
-        const storePath = path.join(normalizedRoot, "credentials", "profiles.json")
-        assertSupportedPath(storePath)
+        const storePath = computePlaintextCredentialStorePath(options)
         // Canonical paths authorize the location only; the returned path retains the fixed suffix.
         await assertSafeLocation(storePath)
         return storePath
@@ -430,7 +448,7 @@ export async function readSecureAutocodeConfig(configPath: string): Promise<Secu
 export async function readPlaintextCredentialStore(options?: PlaintextCredentialOptions): Promise<PlaintextCredentialStoreReadResult> {
     try {
         const settings = readOptions(options)
-        const storePath = await resolvePlaintextCredentialStorePath(settings)
+        const storePath = await resolveTextCredentialStorePath(settings)
         let result: SecureWindowsFileReadResult
         if (process.platform === "win32") {
             result = await readSecureWindowsFile(storePath, MAX_PLAINTEXT_STORE_BYTES, { expectedSid: settings.expectedSid })
@@ -451,10 +469,7 @@ export async function readPlaintextCredentialStore(options?: PlaintextCredential
     }
 }
 
-async function readConfiguredTextProfiles(options?: PlaintextCredentialOptions): Promise<CredentialConfigProfiles> {
-    const settings = readOptions(options)
-    const storePath = await resolvePlaintextCredentialStorePath(settings)
-    const configPath = path.join(path.dirname(path.dirname(storePath)), "autocode.jsonc")
+async function readTextProfilesFromConfig(configPath: string, settings: PlaintextCredentialOptions): Promise<CredentialConfigProfiles> {
     try {
         const file = await open(configPath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
         try {
@@ -493,6 +508,25 @@ async function readConfiguredTextProfiles(options?: PlaintextCredentialOptions):
     } catch {
         throw new CredentialError("invalid")
     }
+}
+
+async function readConfiguredTextProfiles(options?: PlaintextCredentialOptions): Promise<CredentialConfigProfiles> {
+    const settings = readOptions(options)
+    const storePath = await resolveTextCredentialStorePath(settings)
+    const configPaths = [path.join(path.dirname(path.dirname(storePath)), "autocode.jsonc")]
+    if (settings.worktree !== undefined && settings.directory !== undefined) {
+        for (const candidate of enumerateAutocodeConfigCandidates({ worktree: settings.worktree, directory: settings.directory })) {
+            if (!candidate.roles.includes("global") && !configPaths.includes(candidate.path)) configPaths.push(candidate.path)
+        }
+    }
+    const merged: CredentialConfigProfiles = {}
+    for (const configPath of configPaths) {
+        const profiles = await readTextProfilesFromConfig(configPath, settings)
+        for (const kind of ["db", "rest", "ssh"] as const) {
+            if (profiles[kind] !== undefined) Object.assign(merged[kind] ??= {}, profiles[kind])
+        }
+    }
+    return merged
 }
 
 export function createPlaintextCredentialProvider(options?: PlaintextCredentialOptions): CredentialProvider {

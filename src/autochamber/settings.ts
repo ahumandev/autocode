@@ -177,7 +177,7 @@ function samePath(left: readonly (string | number)[], right: readonly (string | 
 function rawValues(candidate: AutocodeConfigCandidateDetail): SettingsValue[] {
     if (candidate.state === "missing") return []
     if (candidate.state === "unreadable") {
-        return candidate.validity === "valid" && candidate.credentialProvider
+        return candidate.credentialProvider
             ? [{ path: ["autocode", "credentials", "provider"], value: candidate.credentialProvider }] : []
     }
     const root = "document" in candidate ? candidate.document : undefined
@@ -218,7 +218,8 @@ function rawValues(candidate: AutocodeConfigCandidateDetail): SettingsValue[] {
     }
     const directory = property(property(ac, "memory"), "directory")
     if (typeof directory === "string" && directory.trim()) add(["autocode", "memory", "directory"], directory)
-    if (candidate.roles.includes("global")) {
+    if (candidate.roles.includes("global") || candidate.roles.includes("worktree")
+        || candidate.roles.includes("intermediate") || candidate.roles.includes("active")) {
         try {
             validateGlobalCredentialDocument(root)
             const credentials = record(ac) && Object.hasOwn(ac, "credentials")

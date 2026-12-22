@@ -13,6 +13,7 @@ const SERVICE_PATH = fileURLToPath(new URL("../autochamber/credentials.ts", impo
 const PLAINTEXT_PATH = fileURLToPath(new URL("./plaintext.ts", import.meta.url))
 const PROVISION_PATH = fileURLToPath(new URL("./provision.ts", import.meta.url))
 const HANDLERS_PATH = fileURLToPath(new URL("../autochamber/service/handlers.ts", import.meta.url))
+const SETTINGS_PATH = fileURLToPath(new URL("../autochamber/settings.ts", import.meta.url))
 const CONFIG_PATH = fileURLToPath(new URL("../config.ts", import.meta.url))
 const SECRET = "synthetic-windows-credential-test-canary"
 
@@ -31,6 +32,8 @@ describe("Windows credential provider with fake transport", (): void => {
         const source = `
             import { expect, mock } from "bun:test"
             import { createHash } from "node:crypto"
+            const warnings = []
+            console.warn = message => warnings.push(String(message))
             const childProcess = await import("node:child_process")
             const fs = await import("node:fs/promises")
             const path = await import("node:path")
@@ -142,9 +145,11 @@ describe("Windows credential provider with fake transport", (): void => {
                 },
             }))
             const { createAutoChamberServiceHandlers } = await import(${JSON.stringify(HANDLERS_PATH)})
+            const { settingsScopeId } = await import(${JSON.stringify(SETTINGS_PATH)})
             const handlers = createAutoChamberServiceHandlers({ projects: [] })
+            const scopeId = settingsScopeId(path.win32.join(process.env.OPENCODE_CONFIG_DIR, "autocode.jsonc"))
             const writes = () => calls.filter(item => item.request.operation === "profile-pair-write")
-            const input = { kind: "db", id: "api", provider: "windows",
+            const input = { kind: "db", id: "api", provider: "windows", scopeId,
                 fields: { connection: "postgres://localhost/example", username: "synthetic-user", password: "synthetic-password" } }
             const listing = await handlers.listProfiles()
             expect(listing.ok).toBe(true)
@@ -166,7 +171,7 @@ describe("Windows credential provider with fake transport", (): void => {
             const catalog = await handlers.listProfiles()
             expect(catalog.data.profiles).toMatchObject([{ id: "API", provider: "windows", readOnly: false, unavailable: false }])
             const priorStamp = stamp(JSON.stringify(pairs.get("AutoCode/v2/db/API")))
-            const update = { kind: "db", id: "api", provider: "windows", revision: created.data.revision,
+            const update = { kind: "db", id: "api", provider: "windows", scopeId, revision: created.data.revision,
                 confirm: true, fields: { password: { op: "set", value: "synthetic-rotated" } } }
             expect((await handlers.patchProfile(update)).ok).toBe(true)
             expect(writes().at(-1)).toMatchObject({
@@ -177,7 +182,7 @@ describe("Windows credential provider with fake transport", (): void => {
             expect(JSON.stringify(current)).not.toContain("synthetic-rotated")
             const finalStamp = stamp(JSON.stringify(pairs.get("AutoCode/v2/db/API")))
             expect((await handlers.patchProfile({
-                kind: "db", id: "api", provider: "windows", revision: current.revision, confirm: true,
+                kind: "db", id: "api", provider: "windows", scopeId, revision: current.revision, confirm: true,
                 fields: { username: { op: "clear" }, password: { op: "clear" } },
             })).ok).toBe(true)
             expect(calls.filter(item => item.request.operation === "profile-pair-delete").at(-1)).toMatchObject({
@@ -215,6 +220,8 @@ describe("Windows credential provider with fake transport", (): void => {
                 .every(item => item.options.expectedSid === sid && item.request.authenticationId === luid)).toBe(true)
             expect(calls.some(item => item.request.operation === "file-write" || item.request.operation === "write")).toBe(false)
             expect(stored.has("AutoCode/v1/db/OTHER")).toBe(false)
+            expect(warnings.every(message => message.startsWith("autocode: credential inventory "))).toBe(true)
+            expect(JSON.stringify(warnings)).not.toContain("synthetic-password")
         `
         const directory = await mkdtemp(join(tmpdir(), "autocode-handler-mock-"))
         const configRoot = await mkdtemp(join(tmpdir(), "autocode-handler-config-"))
@@ -245,6 +252,8 @@ describe("Windows credential provider with fake transport", (): void => {
             import { expect, mock } from "bun:test"
             import { Buffer } from "node:buffer"
             import { createHash } from "node:crypto"
+            const warnings = []
+            console.warn = message => warnings.push(String(message))
             for (const key of ["AUTOCODE_DOTENV_SYNTHETIC", "BUN_OPTIONS", "NODE_OPTIONS", "NODE_PATH"]) {
                 expect(process.env[key]).toBeUndefined()
             }
@@ -848,6 +857,8 @@ describe("Windows credential provider with fake transport", (): void => {
             const pinnedRequests = requests.filter(item => item.request.operation === "profile-enumerate")
             expect(pinnedRequests.every(item => item.options.expectedSid === sid && item.request.authenticationId === "0000000000000001")).toBe(true)
             expect(new Set(pinnedRequests.map(item => item.request.kind))).toEqual(new Set(["db", "rest", "ssh"]))
+            expect(warnings.every(message => message.startsWith("autocode: credential inventory "))).toBe(true)
+            expect(JSON.stringify(warnings)).not.toContain(secret)
         `
         const directory = await mkdtemp(join(tmpdir(), "autocode-windows-mock-"))
         const configRoot = await mkdtemp(join(tmpdir(), "autocode-windows-config-"))

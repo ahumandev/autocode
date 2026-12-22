@@ -113,6 +113,25 @@ function profileScope(snapshot: SettingsSnapshot): { scopeId: string | undefined
 }
 
 const APPLIED_SCOPE = "$applied"
+
+function selectedProfileScope(snapshot: SettingsSnapshot, selectedId: string | undefined): ReturnType<typeof profileScope> {
+    const applied = profileScope(snapshot)
+    const globals = snapshot.scopes.filter((scope): boolean => roles(scope).includes("global"))
+    const global = globals.length === 1 ? globals[0] : undefined
+    if (global === undefined && applied.native) return { ...applied, scopeId: undefined }
+    const globalView = global?.settings.credentialsProvider
+    const globalPolicy = globalView?.raw ?? globalView?.defaultValue
+        ?? (globalView?.sourceOrigin === undefined || globalView.sourceOrigin.scopeId === global?.id ? globalView?.effective : undefined)
+    if (selectedId === APPLIED_SCOPE) {
+        return { ...applied, scopeId: global && snapshot.scopes.length > 0 ? APPLIED_SCOPE : undefined }
+    }
+    const selected = snapshot.scopes.find((scope): boolean => scope.id === selectedId)
+    const policy = selected && roles(selected).includes("global") ? globalPolicy
+        : selected?.settings.credentialsProvider?.raw ?? globalPolicy
+    const native = policy === "windows" || policy === "linux"
+    return { scopeId: native && policy === globalPolicy ? global?.id : selected?.id, native, policy }
+}
+
 const TIER_VARIANTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
 let tierVariantListSequence = 0
 let ruleResourceHelpSequence = 0
@@ -214,10 +233,14 @@ export function mountSettings(
         return snapshot?.scopes.find((scope): boolean => scope.id === id)
     }
 
-    function selectScope(id: string | undefined): void {
+    function selectScope(id: string | undefined, notify: boolean = true): void {
         if (id !== selectedId && !writingCredentialPolicy) retainQueued()
         selectedId = id
         onAppliedScopeChange?.(id === APPLIED_SCOPE)
+        if (snapshot && notify) {
+            const profile = selectedProfileScope(snapshot, id)
+            onResolvedScope?.(profile.scopeId, profile.native, profile.policy)
+        }
     }
 
     function recordDraft(event: Event): void {
@@ -328,7 +351,7 @@ export function mountSettings(
     function policySnapshotMatches(value: SettingsSnapshot, scope: ScopeView, change: ScalarSettingChange, acknowledged: boolean = true): boolean {
         const globals = value.scopes.filter((candidate): boolean => roles(candidate).includes("global"))
         const global = globals.length === 1 ? globals[0] : undefined
-        const profile = profileScope(value)
+        const profile = selectedProfileScope(value, global?.id)
         if (!global || global.id !== scope.id || global.source !== scope.source || global.scopeRoot !== scope.scopeRoot
             || JSON.stringify(roles(global)) !== JSON.stringify(roles(scope)) || !global.writable || !global.revision
             || global.scopeState === "invalid" || global.scopeState === "unreadable"
@@ -455,10 +478,12 @@ export function mountSettings(
             if (result.ok) {
                 captureDraft()
                 snapshot = result.value
-                if (selectedId === undefined) selectScope(APPLIED_SCOPE)
-                else if (selectedId !== APPLIED_SCOPE && !snapshot.scopes.some((scope): boolean => scope.id === selectedId)) selectScope(defaultScope(snapshot))
-                const profile = profileScope(snapshot)
-                onResolvedScope?.(profile.scopeId, profile.native, profile.policy)
+                if (selectedId === undefined) selectScope(APPLIED_SCOPE, false)
+                else if (selectedId !== APPLIED_SCOPE && !snapshot.scopes.some((scope): boolean => scope.id === selectedId)) selectScope(defaultScope(snapshot), false)
+                const globalScope = snapshot.scopes.find((scope): boolean => roles(scope).includes("global"))
+                const profile = selectedProfileScope(snapshot, globalScope?.id)
+                const selectedProfile = selectedProfileScope(snapshot, selectedId)
+                onResolvedScope?.(selectedProfile.scopeId, selectedProfile.native, selectedProfile.policy)
                 if (disposed || suspended || token !== generation) return
                 const recoveredPolicy = policyUncertain && uncertainPolicyWrite !== undefined
                     && policySnapshotMatches(snapshot, uncertainPolicyWrite.scope, uncertainPolicyWrite.change, uncertainPolicyWrite.acknowledged)
@@ -696,9 +721,9 @@ export function mountSettings(
                     }
                 }
                 snapshot = refreshed.value
-                if (selectedId !== APPLIED_SCOPE && !snapshot.scopes.some((item): boolean => item.id === selectedId)) selectScope(defaultScope(snapshot))
-                const profile = profileScope(snapshot)
-                onResolvedScope?.(profile.scopeId, profile.native, profile.policy)
+                if (selectedId !== APPLIED_SCOPE && !snapshot.scopes.some((item): boolean => item.id === selectedId)) selectScope(defaultScope(snapshot), false)
+                const selectedProfile = selectedProfileScope(snapshot, selectedId)
+                onResolvedScope?.(selectedProfile.scopeId, selectedProfile.native, selectedProfile.policy)
                 if (disposed || suspended || token !== generation) return
                 blocked = false
                 refreshedMove = move
@@ -1533,11 +1558,12 @@ export function mountSettings(
             return
         }
         const scopes = snapshot.scopes
-        const profile = profileScope(snapshot)
+        const profile = selectedProfileScope(snapshot, selectedId)
         function createScopeControl(credentials: boolean): HTMLLabelElement {
             const scopeSelect = element("select")
             scopeSelect.dataset.scopePicker = "true"
-            const forcedGlobal = credentials && profile.native
+            const forcedGlobal = credentials && profile.native && selectedId !== APPLIED_SCOPE
+                && snapshot?.scopes.some((scope): boolean => scope.id === profile.scopeId && roles(scope).includes("global")) === true
             const placeholder = element("option", "Choose a scope")
             placeholder.value = ""
             scopeSelect.append(placeholder)

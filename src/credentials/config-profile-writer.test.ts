@@ -1,6 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { chmod, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
@@ -30,6 +30,76 @@ async function withGlobalConfig(run: (root: string, file: string) => Promise<voi
 }
 
 describe("global credential config writer", (): void => {
+    test.skipIf(process.platform === "win32")("writes and deletes only the selected worktree text configuration", async (): Promise<void> => {
+        await withGlobalConfig(async (root: string, file: string): Promise<void> => {
+            const worktree = join(root, "worktree")
+            const local = join(worktree, ".opencode")
+            await mkdir(local, { recursive: true, mode: 0o700 })
+            await writeFile(file, '{"autocode":{"credentials":{"text":{"db":{"DATABASE":{"connection":"global"}}}}}}', { mode: 0o600 })
+            const scope = { worktree }
+            const initial = await readConfigProfileRevision(undefined, "text", scope)
+            expect(initial).toBe("missing")
+            const result = await setConfigProfile(target, { connection: "local", password: secret }, initial, undefined, scope)
+            expect(result.status).toBe("written")
+            if (result.status !== "written") throw new Error("Expected write")
+            expect(await readFile(file, "utf8")).not.toContain(secret)
+            await expect(setConfigProfile(target, { connection: "stale" }, initial, undefined, scope))
+                .rejects.toMatchObject({ reason: "changed" })
+            await expect(setConfigProfile({ ...target, provider: "windows" }, { connection: "native" }, result.revision, undefined, scope))
+                .rejects.toMatchObject({ code: "invalid" })
+            expect((await deleteConfigProfile(target, result.revision, undefined, scope)).status).toBe("written")
+            expect(await readFile(file, "utf8")).toContain('"connection":"global"')
+            expect(await readFile(join(local, "autocode.jsonc"), "utf8")).not.toContain(secret)
+        })
+    })
+
+    test.skipIf(process.platform === "win32")("rejects a symlinked worktree config directory", async (): Promise<void> => {
+        await withGlobalConfig(async (root: string): Promise<void> => {
+            const worktree = join(root, "worktree")
+            const destination = join(root, "destination")
+            await mkdir(worktree, { mode: 0o700 })
+            await mkdir(destination, { mode: 0o700 })
+            await symlink(destination, join(worktree, ".opencode"))
+            await expect(readConfigProfileRevision(undefined, "text", { worktree })).rejects.toMatchObject({ code: "denied" })
+        })
+    })
+
+    for (const location of ["git", "workspace"] as const) {
+        test.skipIf(process.platform === "win32")(`reads, sets and deletes text profiles in a ${location} root`, async (): Promise<void> => {
+            const temp = await mkdtemp(join(tmpdir(), "autocode-config-location-"))
+            const root = join(temp, "config")
+            const previousCwd = process.cwd()
+            const previousConfig = process.env.OPENCODE_CONFIG_DIR
+            try {
+                await mkdir(root, { mode: 0o700 })
+                if (location === "git") await mkdir(join(temp, ".git"))
+                else process.chdir(temp)
+                process.env.OPENCODE_CONFIG_DIR = root
+                const initial = await readConfigProfileRevision()
+                expect(initial).toBe("missing")
+                const profile = { connection: "fixture-database", password: secret }
+                const written = await setConfigProfile(target, profile, initial)
+                expect(written.status).toBe("written")
+                if (written.status !== "written") throw new Error("Expected write")
+                expect(await readConfigProfileRevision()).toBe(written.revision)
+                const contents = JSON.parse(await readFile(join(root, "autocode.jsonc"), "utf8"))
+                expect(contents.autocode.credentials.text.db.DATABASE).toEqual(profile)
+                const deleted = await deleteConfigProfile(target, written.revision)
+                expect(deleted.status).toBe("written")
+                if (deleted.status !== "written") throw new Error("Expected delete")
+                expect(await readConfigProfileRevision()).toBe(deleted.revision)
+                const after = await readFile(join(root, "autocode.jsonc"), "utf8")
+                expect(after).not.toContain(secret)
+                expect(JSON.parse(after).autocode?.credentials?.text?.db?.DATABASE).toBeUndefined()
+            } finally {
+                process.chdir(previousCwd)
+                if (previousConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
+                else process.env.OPENCODE_CONFIG_DIR = previousConfig
+                await rm(temp, { recursive: true, force: true })
+            }
+        })
+    }
+
     test.skipIf(process.platform === "win32")("sets and deletes profiles while preserving siblings, comments and mode", async (): Promise<void> => {
         await withGlobalConfig(async (_root: string, file: string): Promise<void> => {
             const original = '{\n  // retain this\n  "other": {"value": 1},\n  "autocode": {"credentials": {"provider": "text", "text": {"db": {"OTHER": {"connection": "other"}}}}},\n}\n'

@@ -95,7 +95,7 @@ async function readPair(kind: CredentialKind, id: string, pin: Readonly<WindowsP
 
 async function readRevision(pin: Readonly<WindowsProfilePin>): Promise<string> {
     await checkedPin(pin)
-    const revision = await configWriter.readConfigProfileRevision(pin)
+    const revision = await configWriter.readConfigProfileRevision(pin, "native")
     await checkedPin(pin)
     return revision
 }

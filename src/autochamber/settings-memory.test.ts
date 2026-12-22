@@ -557,20 +557,20 @@ describe("settings mutations against in-memory config files", () => {
         expect(commits).toEqual([globalFile])
     })
 
-    test("projects nested global credential policy and ignores local policy", async () => {
+    test("projects local credential policy overriding global policy", async () => {
         seed(globalFile, '{ "autocode": { "credentials": { "provider": "windows" } } }')
         seed(projectFile, '{ "autocode": { "credentials": { "provider": "linux" } } }')
         const service = await readSettings(context)
         const path = ["autocode", "credentials", "provider"]
-        const source = { file: globalFile, path, scopeId: settingsScopeId(globalFile) }
+        const globalSource = { file: globalFile, path, scopeId: settingsScopeId(globalFile) }
+        const source = { file: projectFile, path, scopeId: settingsScopeId(projectFile) }
         expect(service.scopes.find((item): boolean => item.file === globalFile)?.values).toContainEqual({ path, value: "windows" })
-        expect(service.scopes.find((item): boolean => item.file === projectFile)?.values).not.toContainEqual({ path, value: "linux" })
-        expect(service.effective?.values).toContainEqual({ path, value: "windows", source, overridden: [] })
+        expect(service.scopes.find((item): boolean => item.file === projectFile)?.values).toContainEqual({ path, value: "linux" })
+        expect(service.effective?.values).toContainEqual({ path, value: "linux", source, overridden: [globalSource] })
         const global = await scope(transport(), globalFile)
         const project = await scope(transport(), projectFile)
-        expect(global.settings.credentialsProvider).toMatchObject({ state: "local", raw: "windows", effective: "windows", sourceOrigin: source })
-        expect(project.settings.credentialsProvider).toMatchObject({ state: "inherited", effective: "windows", sourceOrigin: source })
-        expect(project.settings.credentialsProvider?.raw).toBeUndefined()
+        expect(global.settings.credentialsProvider).toMatchObject({ state: "overridden", raw: "windows", effective: "linux", sourceOrigin: source })
+        expect(project.settings.credentialsProvider).toMatchObject({ state: "local", raw: "linux", effective: "linux", sourceOrigin: source })
     })
 
     test("projects legacy global policy when nested credentials are absent", async (): Promise<void> => {

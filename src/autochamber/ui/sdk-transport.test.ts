@@ -602,6 +602,50 @@ describe("credential transport", () => {
         },
     }
 
+    test("binds profile reads and mutations to the selected scope and directory", async () => {
+        const requests: GuestRequest[] = []
+        const host = { serviceRequest: async (request: GuestRequest) => {
+            requests.push(request)
+            return request.method === "GET" ? { status: 200, body: JSON.stringify(listing) }
+                : { status: request.method === "POST" ? 201 : 200, body: JSON.stringify({ ok: true, data: { deleted: true } }) }
+        } }
+        const transport = createSdkTransport(host, "/project", (): boolean => true, "worktree")
+        await transport.readProfiles()
+        expect(requests[0].query).toEqual({ directory: "/project", scopeId: "worktree" })
+        const create = { kind: "rest", id: "new", mode: "create", provider: "text", expectedPolicy: "auto",
+            plaintextConsent: true, fields: { authorization: { op: "set", value: "synthetic" } } } as const
+        expect((await transport.writeProfile(create)).ok).toBe(true)
+        expect(JSON.parse(String(requests[1].body))).toMatchObject({ scopeId: "worktree", directory: "/project" })
+        await transport.readProfiles()
+        expect((await transport.writeProfile({ kind: "db", id: "DB", mode: "update", provider: "text",
+            revision: "db-revision", plaintextConsent: true, fields: { password: { op: "clear" } } })).ok).toBe(true)
+        expect(JSON.parse(String(requests[3].body))).toMatchObject({ scopeId: "worktree", directory: "/project" })
+        await transport.readProfiles()
+        expect((await transport.deleteProfile!({ kind: "db", id: "DB", provider: "text", revision: "db-revision", confirmed: true })).ok).toBe(true)
+        expect(JSON.parse(String(requests[5].body))).toMatchObject({ scopeId: "worktree", directory: "/project" })
+        const applied = createSdkTransport(host, "/project", (): boolean => true, "$applied")
+        await applied.readProfiles()
+        expect(requests[6].query).toEqual({ directory: "/project", scopeId: "$applied" })
+        expect((await applied.writeProfile(create)).ok).toBe(false)
+        expect((await applied.deleteProfile!({ kind: "db", id: "DB", provider: "text", revision: "db-revision", confirmed: true })).ok).toBe(false)
+        expect(requests).toHaveLength(7)
+    })
+
+    test("does not reuse profile capabilities across scopes", async () => {
+        const requests: GuestRequest[] = []
+        const host = { serviceRequest: async (request: GuestRequest) => {
+            requests.push(request)
+            return { status: 200, body: JSON.stringify(listing) }
+        } }
+        const global = createSdkTransport(host, "/project", (): boolean => true, "global")
+        const worktree = createSdkTransport(host, "/project", (): boolean => true, "worktree")
+        await global.readProfiles()
+        const update = { kind: "db", id: "DB", mode: "update", provider: "text", revision: "db-revision",
+            plaintextConsent: true, fields: { password: { op: "clear" } } } as const
+        expect((await worktree.writeProfile(update)).ok).toBe(false)
+        expect(requests).toHaveLength(1)
+    })
+
     test("maps groups and configured booleans without exposing extra values", async () => {
         const transport = createSdkTransport({
             serviceRequest: async () => ({ status: 200, body: JSON.stringify(listing) }),
@@ -617,7 +661,7 @@ describe("credential transport", () => {
         expect(JSON.stringify(result.value)).not.toContain("synthetic-hidden")
     })
 
-    test("maps only allowed SSH and DB values and discards secrets and connections", async () => {
+    test("maps DB display values while discarding unrelated SSH secrets", async () => {
         const data = structuredClone(listing)
         Object.assign(data.data.profiles[1], {
             values: { host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
@@ -634,10 +678,26 @@ describe("credential transport", () => {
         expect(result.value.profiles[1].values).toEqual({
             host: "ssh.example.test", username: "ssh-user", port: "2222", keyfile: "/key", agent: "agent",
         })
-        expect(result.value.profiles[2].values).toEqual({ username: "db-user" })
-        for (const secret of ["ssh-password-canary", "ssh-keypass-canary", "db-password-canary", "connection-canary"]) {
+        expect(result.value.profiles[2].values).toEqual({
+            username: "db-user", connection: "postgres://user:connection-canary@localhost/db", password: "db-password-canary",
+        })
+        for (const secret of ["ssh-password-canary", "ssh-keypass-canary"]) {
             expect(JSON.stringify(result.value)).not.toContain(secret)
         }
+    })
+
+    test.each(["windows", "linux"])("discards standalone DB password from %s responses", async (name) => {
+        const data = structuredClone(listing)
+        Object.assign(data.data.profiles[2], {
+            provider: name, values: { connection: "postgres://user:embedded@localhost/db", password: "native-secret" },
+        })
+        const transport = createSdkTransport({
+            serviceRequest: async () => ({ status: 200, body: JSON.stringify(data) }),
+        }, null)
+        const result = await transport.readProfiles()
+        if (!result.ok) throw new Error("Listing unavailable")
+        expect(result.value.profiles[2].values).toEqual({ connection: "postgres://user:embedded@localhost/db" })
+        expect(JSON.stringify(result.value)).not.toContain("native-secret")
     })
 
     test("rejects malformed DB display values", async () => {
@@ -717,7 +777,7 @@ describe("credential transport", () => {
                 requests.push(request)
                 return { status: 200, body: JSON.stringify(request.method === "GET" ? malformed : { ok: true, data: {} }) }
             },
-        }, null)
+        }, null, (): boolean => true, "global")
         const result = await transport.readProfiles()
         if (!result.ok) throw new Error("Listing unavailable")
         expect(result.value.providers?.find((item) => item.provider === "linux")).toMatchObject({
@@ -741,7 +801,7 @@ describe("credential transport", () => {
             serviceRequest: async (request: GuestRequest) => request.method === "GET"
                 ? { status: 200, body: JSON.stringify(data) }
                 : { status: 500, body: JSON.stringify({ error: { code, message: "private-canary" } }) },
-        }, null)
+        }, null, (): boolean => true, "global")
         await transport.readProfiles()
         const result = await transport.writeProfile({
             kind: "ssh", id: "MY_SERVER", mode: "update", provider: "linux", revision: "revision",
@@ -759,7 +819,7 @@ describe("credential transport", () => {
                 return request.method === "GET" ? { status: 200, body: JSON.stringify(listing) }
                     : { status: request.method === "POST" ? 201 : 200, body: JSON.stringify({ ok: true, data: {} }) }
             },
-        }, null)
+        }, null, (): boolean => true, "global")
         await transport.readProfiles()
         const create = { kind: "ssh", id: "my-server", mode: "create", provider: "text", expectedPolicy: "auto",
             plaintextConsent: false, fields: { host: { op: "set", value: "synthetic-host" }, agent: { op: "set", value: "synthetic-agent" } } } as const
@@ -770,7 +830,7 @@ describe("credential transport", () => {
         expect(requests).toHaveLength(1)
         expect((await transport.writeProfile({ ...create, plaintextConsent: true })).ok).toBe(true)
         expect(JSON.parse(String(requests[1].body))).toEqual({
-            kind: "ssh", id: "my-server", provider: "text", expectedPolicy: "auto", confirmPlaintext: true,
+            kind: "ssh", id: "my-server", provider: "text", scopeId: "global", expectedPolicy: "auto", confirmPlaintext: true,
             fields: { host: "synthetic-host", agent: "synthetic-agent" },
         })
         await transport.readProfiles()
@@ -781,7 +841,7 @@ describe("credential transport", () => {
         expect((await transport.writeProfile({ ...update, revision: "stale" })).ok).toBe(false)
         expect((await transport.writeProfile(update)).ok).toBe(true)
         expect(JSON.parse(String(requests[3].body))).toEqual({
-            kind: "rest", id: "API", provider: "windows", revision: "revision", fields: update.fields,
+            kind: "rest", id: "API", provider: "windows", scopeId: "global", revision: "revision", fields: update.fields,
         })
     })
 
@@ -793,7 +853,7 @@ describe("credential transport", () => {
                 return request.method === "GET" ? { status: 200, body: JSON.stringify(listing) }
                     : { status: 200, body: JSON.stringify({ ok: true, data: { deleted: true } }) }
             },
-        }, null)
+        }, null, (): boolean => true, "global")
         await transport.readProfiles()
         const input = { kind: "db", id: "DB", provider: "text", revision: "db-revision", confirmed: true } as const
         if (!transport.deleteProfile) throw new Error("Delete unavailable")
@@ -801,7 +861,7 @@ describe("credential transport", () => {
         expect((await transport.deleteProfile(input)).ok).toBe(true)
         expect(requests[1].method).toBe("DELETE")
         expect(JSON.parse(String(requests[1].body))).toEqual({
-            kind: "db", id: "DB", provider: "text", revision: "db-revision", confirm: true,
+            kind: "db", id: "DB", provider: "text", scopeId: "global", revision: "db-revision", confirm: true,
         })
         expect((await transport.deleteProfile(input)).ok).toBe(false)
         expect(requests).toHaveLength(2)

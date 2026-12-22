@@ -48,15 +48,14 @@ export function start(connect: typeof connectHost = connectHost, makeTransport: 
     const sections = { settings: contents[0], models: contents[1], credentials: contents[2], permissions: contents[3] }
     let disposeProfiles = mountProfiles(profilesRoot, undefined, undefined, undefined, undefined, undefined, profileCreateActions)
     let appliedScope = false
-    let nativePolicy = false
     let profilePolicyBlocked = false
     let profilePolicyUncertain = false
     let profileRefreshGuard: object | undefined
     const appliedScopeChanged = (applied: boolean): void => {
         appliedScope = applied
-        const readOnly = profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || (applied && !nativePolicy)
+        const readOnly = profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || applied
         profilesScope.disabled = profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined
-        profilesReadOnly.hidden = !applied || nativePolicy
+        profilesReadOnly.hidden = !applied
         disposeProfiles.setReadOnly(readOnly)
     }
 
@@ -153,7 +152,7 @@ export function start(connect: typeof connectHost = connectHost, makeTransport: 
                         if (!profilePolicyUncertain) awaitingPolicyCatalog = false
                     }
                 }
-                if (profilePolicyBlocked) void transport.readProfiles().then((result): void => {
+                if (profilePolicyBlocked) void makeTransport(client, directory, active, "$applied").readProfiles().then((result): void => {
                     catalogChanged(result.ok ? result.value : undefined)
                 })
                 invalidateSettings = transport.invalidateSettings
@@ -184,11 +183,13 @@ export function start(connect: typeof connectHost = connectHost, makeTransport: 
                     disposeSettings.setPolicyRecovery(true)
                     appliedScopeChanged(appliedScope)
                     cleanup(disposeProfiles)
+                    const mountedScope = profileScope
                     disposeProfiles = pending || profileScope === undefined
                         ? mountProfiles(profilesRoot, undefined, undefined, undefined, undefined, undefined, profileCreateActions)
-                        : mountProfiles(profilesRoot, makeTransport(client, directory, active), profileDrafts, profileScope, undefined, active, profileCreateActions, catalogChanged)
+                        : mountProfiles(profilesRoot, makeTransport(client, directory, (): boolean => active() && profileScope === mountedScope, profileScope),
+                            profileDrafts, profileScope, undefined, active, profileCreateActions, catalogChanged)
                     if (profileScope === undefined) profilesRefreshStatus.textContent = "Credential scope is unavailable. Refresh settings and profiles before writing."
-                    disposeProfiles.setReadOnly(profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || (appliedScope && !nativePolicy))
+                    disposeProfiles.setReadOnly(profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || appliedScope)
                     return true
                 }
                 const confirmPrivateInputs = async (reason: "policy" | "refresh"): Promise<boolean> => {
@@ -226,26 +227,20 @@ export function start(connect: typeof connectHost = connectHost, makeTransport: 
                         deferred.push((): void => scopeResolved(scopeId, native, policy))
                         return
                     }
-                    nativePolicy = native
                     appliedScopeChanged(appliedScope)
-                    if (profileScope !== undefined && (profileScope !== scopeId || resolvedPolicy !== policy)) {
-                        if ((profilePolicyBlocked || profilePolicyUncertain) && !hasPrivateProfileInputs(profilesRoot)) {
-                            profileScope = scopeId
-                            resolvedPolicy = policy
-                            return
-                        }
-                        if (manualRefreshPending) manualScopeTransfer = { directory }
-                        transition.change(directory, true)
+                    if (profileScope === scopeId && resolvedPolicy === policy) return
+                    if (profileScope === scopeId && (profilePolicyBlocked || profilePolicyUncertain) && !hasPrivateProfileInputs(profilesRoot)) {
+                        resolvedPolicy = policy
                         return
                     }
                     resolvedPolicy = policy
-                    if (profileScope === scopeId) return
                     profileScope = scopeId
                     cleanup(disposeProfiles)
                     disposeProfiles = scopeId === undefined || profilePolicyBlocked
                         ? mountProfiles(profilesRoot, undefined, undefined, undefined, undefined, undefined, profileCreateActions)
-                        : mountProfiles(profilesRoot, makeTransport(client, directory, active), profileDrafts, scopeId, undefined, active, profileCreateActions, catalogChanged)
-                    disposeProfiles.setReadOnly(profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || (appliedScope && !nativePolicy))
+                        : mountProfiles(profilesRoot, makeTransport(client, directory, (): boolean => active() && profileScope === scopeId, scopeId),
+                            profileDrafts, scopeId, undefined, active, profileCreateActions, catalogChanged)
+                    disposeProfiles.setReadOnly(profilePolicyBlocked || profilePolicyUncertain || profileRefreshGuard !== undefined || appliedScope)
                     const transfer = manualScopeTransfer
                     if (transfer && transfer.directory === directory) {
                         profilesRefreshStatus.textContent = "Refreshing profiles."

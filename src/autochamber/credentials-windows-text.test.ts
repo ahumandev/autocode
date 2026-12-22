@@ -15,6 +15,10 @@ test("Windows text profiles use pinned config writes and retain legacy profiles 
     const source = `
         import { expect, mock } from "bun:test"
         import { createHash } from "node:crypto"
+        const warnings = []
+        const originalWarn = console.warn
+        console.warn = (...args) => { warnings.push(args) }
+        try {
         const childProcess = await import("node:child_process")
         mock.module("node:child_process", () => ({ ...childProcess, spawn() { throw new Error("Native process forbidden") } }))
         const config = await import(${JSON.stringify(CONFIG)})
@@ -57,6 +61,10 @@ test("Windows text profiles use pinned config writes and retain legacy profiles 
         const plaintext = await import(${JSON.stringify(PLAINTEXT)})
         mock.module(${JSON.stringify(PLAINTEXT)}, () => ({
             ...plaintext, async resolvePlaintextCredentialStorePath() { return "C:\\\\Synthetic\\\\credentials\\\\profiles.json" },
+            async resolveTextCredentialStorePath({ expectedSid }) {
+                expect(expectedSid).toBe(pin.sid)
+                return "C:\\\\Synthetic\\\\credentials\\\\profiles.json"
+            },
         }))
         const writer = await import(${JSON.stringify(WRITER)})
         const writes = []
@@ -139,6 +147,13 @@ test("Windows text profiles use pinned config writes and retain legacy profiles 
         identity = { ...pin, authenticationId: "0000000000000002" }
         expect((await service.createCredentialProfile({ ...input, id: "drift" })).error.code).toBe("provider_unavailable")
         expect(writes).toHaveLength(3)
+        expect(warnings).toEqual([
+            ["autocode: credential inventory text failed: unknown"],
+            ["autocode: credential inventory text failed: unknown"],
+        ])
+        } finally {
+            console.warn = originalWarn
+        }
     `
     const directory = await mkdtemp(join(tmpdir(), "autochamber-windows-text-"))
     try {

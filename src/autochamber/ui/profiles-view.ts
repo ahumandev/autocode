@@ -115,13 +115,14 @@ function presence(row: ProfileSummary | undefined, field: FieldName): boolean {
 }
 
 function profileValue(row: ProfileSummary | undefined, field: FieldName): string | undefined {
-    if (row?.kind === "db" && field === "username") return row.values?.[field]
+    if (row?.kind === "db" && (field === "connection" || field === "username"
+        || (field === "password" && row.provider === "text"))) return row.values?.[field]
     if (row?.kind === "ssh" && (field === "host" || field === "username" || field === "port"
         || field === "keyfile" || field === "agent")) return row.values?.[field]
     return undefined
 }
 
-function renderProfileField(field: FieldName, row: ProfileSummary | undefined): {
+function renderProfileField(field: FieldName, row: ProfileSummary | undefined, kind: ProfileKind, provider: ResolvedProvider): {
     group: HTMLFieldSetElement; action: HTMLSelectElement; input: HTMLInputElement
 } {
     const group = element("fieldset", undefined, "credentials-field-group")
@@ -143,7 +144,8 @@ function renderProfileField(field: FieldName, row: ProfileSummary | undefined): 
     input.setAttribute("aria-label", `New ${FIELD_LABELS[field]}`)
     const isPrivate = PRIVATE_FIELDS.includes(field)
     const storedValue = profileValue(row, field)
-    input.type = field === "port" ? "number" : isPrivate ? "password" : "text"
+    const visibleDbInput = kind === "db" && (field === "connection" || (field === "password" && provider === "text"))
+    input.type = field === "port" ? "number" : isPrivate && !visibleDbInput ? "password" : "text"
     if (storedValue !== undefined) input.value = storedValue
     if (isPrivate && storedValue === undefined && presence(row, field)) input.placeholder = "•••••••• (configured; unchanged)"
     if (field === "port") {
@@ -292,9 +294,6 @@ export function mountProfiles(
         }
         if (snapshot === undefined) return
         const current = snapshot
-        content.append(element("p", "Profile config is global only, at autocode.credentials.<provider>.<kind>.<profile>.<field> in global autocode.jsonc.", "metadata"))
-        content.append(element("p", "Text stores all fields unencrypted in config. Windows stores username and password in a Generic Credential; other fields are unencrypted in config. Linux uses Secret Service for supported fields and config for remaining fields.", "notice"))
-        content.append(element("p", "Linux stores complete profiles in Secret Service. Text writes use global config; legacy profiles cannot be edited here. Windows writes update native credentials and config separately; changes are not atomic.", "notice"))
         if (current.policy !== "windows") content.append(element("p", `Policy: ${providerText(current.policy, true)}`, "metadata"))
         addIssues(content, current.issues)
         if (current.writable !== true) content.append(element("p", issueText({ code: "writer-unavailable" }), "notice"))
@@ -390,11 +389,24 @@ export function mountProfiles(
             && (rowRevision(snapshot, row) !== undefined || (snapshot.providers === undefined && row.provider === undefined))
         if (row && !editable) {
             activeSelection = selection
+            const privateValues: HTMLInputElement[] = []
             editor.append(element("p", `Profile ID: ${row.id}; provider: ${providerText(provider, false)}. Updating is unavailable.`, "notice"))
             for (const field of PROFILE_FIELDS[kind]) {
                 const value = profileValue(row, field)
-                editor.append(element("p", `${FIELD_LABELS[field]}: ${value ?? (presence(row, field) ? "Configured" : "Not configured")}`, "metadata"))
+                if (value !== undefined && PRIVATE_FIELDS.includes(field)) {
+                    const input = element("input")
+                    input.type = "text"
+                    input.readOnly = true
+                    input.value = value
+                    input.dataset.autochamberPrivate = field
+                    input.setAttribute("aria-label", FIELD_LABELS[field])
+                    privateValues.push(input)
+                    editor.append(input)
+                } else {
+                    editor.append(element("p", `${FIELD_LABELS[field]}: ${value ?? (presence(row, field) ? "Configured" : "Not configured")}`, "metadata"))
+                }
             }
+            scrubEditor = (): void => { for (const input of privateValues) input.value = "" }
             addIssues(editor, row.issues)
             setStatus("Selected profile is read-only or its provider or revision is unavailable.")
             return
@@ -519,13 +531,13 @@ export function mountProfiles(
         const errors: Partial<Record<FieldName, HTMLElement>> = {}
         const grid = element("div", undefined, "credentials-field-list")
         for (const field of PROFILE_FIELDS[kind]) {
-            const { group, action, input } = renderProfileField(field, row)
+            const { group, action, input } = renderProfileField(field, row, kind, fixedProvider)
             if (kind === "db") {
                 const error = element("p", "", "notice danger")
                 error.id = `autochamber-profile-error-${++profileHelpSequence}`
                 errors[field] = error
                 const helpText = field === "connection" ? KIND_HELP.db : field === "password"
-                    ? "Stored username is displayed. Connection and password values are masked and never displayed." : undefined
+                    ? `Stored connection and password values are not displayed. New connection values are visible; new password values are ${fixedProvider === "text" ? "visible" : "masked"}.` : undefined
                 if (helpText !== undefined) {
                     group.className += " rule-resource-help"
                     const help = element("span", helpText)

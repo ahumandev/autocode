@@ -319,8 +319,8 @@ function profileSnapshot(data: unknown): ProfilesSnapshot | undefined {
             }, values })
         } else {
             if (row.values !== undefined && !object(row.values)) return undefined
-            const values: Partial<Record<"username", string>> = {}
-            for (const field of ["username"] as const) {
+            const values: Partial<Record<"connection" | "username" | "password", string>> = {}
+            for (const field of ["connection", "username", ...(name === "text" ? ["password" as const] : [])] as const) {
                 const value = row.values?.[field]
                 if (value !== undefined && typeof value !== "string") return undefined
                 if (value !== undefined) values[field] = value
@@ -379,6 +379,7 @@ function settingPatches(change: SettingWrite["change"], context: ScopeContext): 
 
 export function createSdkTransport(
     host: Pick<HostClient, "serviceRequest">, directory: string | null, active: () => boolean = (): boolean => true,
+    profileScopeId?: string,
 ): AutoChamberTransport & { invalidateSettings(): void } {
     let scopes = new Map<string, ScopeContext>()
     let settingsGeneration = 0
@@ -462,7 +463,10 @@ export function createSdkTransport(
         },
         async readProfiles(): Promise<UiResult<ProfilesSnapshot>> {
             profiles = undefined
-            const result = await request(host, { method: "GET", path: "/profiles" })
+            if (!active() || directory === "" || (profileScopeId !== undefined && (!profileScopeId || profileScopeId.includes("\0")))) return failure("invalid")
+            const result = await request(host, { method: "GET", path: "/profiles",
+                ...(profileScopeId === undefined ? {} : { query: { scopeId: profileScopeId, ...(directory === null ? {} : { directory }) } }) })
+            if (!active()) return failure("unavailable")
             if (!result.ok) return result
             try {
                 const snapshot = profileSnapshot(result.value)
@@ -474,6 +478,7 @@ export function createSdkTransport(
         },
         async writeProfile(input: ProfileWrite): Promise<UiResult<void>> {
             if (!active()) return failure("unavailable")
+            if (profileScopeId === undefined || profileScopeId === "$applied") return failure("read-only")
             if (!profiles || !profiles.providers.has(input.provider)
                 || (input.provider === "text" && input.plaintextConsent !== true)) return failure("writer-unavailable")
             if (input.mode === "create" && (!profiles.policy || input.expectedPolicy !== profiles.policy
@@ -491,6 +496,7 @@ export function createSdkTransport(
             profiles = undefined
             const result = await request(host, { method: input.mode === "create" ? "POST" : "PATCH", path: "/profiles", body: JSON.stringify({
                 kind: input.kind, id: input.id, provider: serviceProvider(input.provider), fields,
+                scopeId: profileScopeId, ...(directory === null ? {} : { directory }),
                 ...(input.mode === "update" ? { revision: input.revision } : {}),
                 ...(input.mode === "create" ? { expectedPolicy: input.expectedPolicy } : {}),
                 ...(input.provider === "text" ? { confirmPlaintext: true } : {}),
@@ -501,12 +507,14 @@ export function createSdkTransport(
         },
         async deleteProfile(input: ProfileDelete): Promise<UiResult<void>> {
             if (!active()) return failure("unavailable")
+            if (profileScopeId === undefined || profileScopeId === "$applied") return failure("read-only")
             if (!profiles || input.confirmed !== true || !profiles.providers.has(input.provider)
                 || !profiles.rows.some((row): boolean => row.kind === input.kind && row.id === input.id
                     && row.provider === input.provider && row.writable && !!input.revision && row.revision === input.revision)) return failure("conflict")
             profiles = undefined
             const result = await request(host, { method: "DELETE", path: "/profiles", body: JSON.stringify({
                 kind: input.kind, id: input.id, provider: serviceProvider(input.provider), revision: input.revision, confirm: true,
+                scopeId: profileScopeId, ...(directory === null ? {} : { directory }),
             }) })
             if (!result.ok) return result
             return object(result.value) && result.value.ok === true && object(result.value.data) && result.value.data.deleted === true

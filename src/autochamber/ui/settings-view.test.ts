@@ -275,7 +275,7 @@ describe("settings request invalidation", () => {
         originals.clear()
     })
 
-    function mainFixture(transport: AutoChamberTransport, narrow: boolean = false): {
+    function mainFixture(transport: AutoChamberTransport, narrow: boolean = false, onProfileScope?: (scopeId: string | undefined) => void): {
         nodes: Map<string, FakeElement>; changeDirectory(directory: string | null): void; dispose(): void
     } {
         const nodes = new Map<string, FakeElement>()
@@ -344,8 +344,10 @@ describe("settings request invalidation", () => {
             },
             dispose: (): void => {},
         }
-        const makeTransport = (): AutoChamberTransport & { invalidateSettings(): void } =>
-            Object.assign({}, transport, { invalidateSettings: (): void => {} })
+        const makeTransport = (_host: unknown, _directory: unknown, _active: unknown, scopeId?: string): AutoChamberTransport & { invalidateSettings(): void } => {
+            if (scopeId !== undefined) onProfileScope?.(scopeId)
+            return Object.assign({}, transport, { invalidateSettings: (): void => {} })
+        }
         start(((): typeof host => host) as unknown as Parameters<typeof start>[0], makeTransport as Parameters<typeof start>[1])
         const tokens = Object.fromEntries(["background", "elevated", "foreground", "muted", "subtle", "border", "hover", "selection",
             "focus", "primary", "mutedSurface", "elevatedForeground", "active", "selectionForeground", "primaryForeground",
@@ -795,8 +797,8 @@ describe("settings request invalidation", () => {
             if (!result) throw new Error("Credential scope unavailable")
             return result
         }
-        expect(picker().value).toBe("global")
-        expect(picker().disabled).toBe(true)
+        expect(picker().value).toBe("$applied")
+        expect(picker().disabled).toBe(false)
         selectSettingsScope(sections.permissions, "project")
         expect(picker().value).toBe("global")
         picker().value = "$applied"
@@ -927,6 +929,8 @@ describe("settings request invalidation", () => {
         expect(findAll(panel, (node): boolean => node.tag === "input" && node !== id).every((node): boolean => node.disabled)).toBe(true)
         expect(writes).toEqual([])
         selectSettingsScope(fixture.nodes.get("credentials-content")!, "project")
+        await flushPromises()
+        selectProfileId(profiles, "ssh", "SERVER")
         expect(find(profiles, (node): boolean => node.tag === "form")).toBeDefined()
         expect(find(profiles, (node): boolean => node.textContent === "Update")?.disabled).toBe(false)
         fixture.dispose()
@@ -1017,7 +1021,7 @@ describe("settings request invalidation", () => {
         view()
     })
 
-    test.each(["auto", "windows"] as const)("keeps %s credentials bound to directory resolution, not scope pickers", async (policy) => {
+    test.each(["auto", "windows"] as const)("resolves %s credential scope from settings selection", async (policy) => {
         const root = new FakeElement()
         const profilesRoot = new FakeElement()
         const sections = { settings: new FakeElement(), models: new FakeElement(), credentials: new FakeElement(), permissions: new FakeElement() }
@@ -1042,7 +1046,7 @@ describe("settings request invalidation", () => {
                     readSettings: async () => ({ ok: true, value: { activeScopeId: project, scopes: [
                         { id: "global", role: "global", source: "global", writable: true, revision: "g",
                             settings: { credentialsProvider: { state: "local", raw: policy, effective: policy } } },
-                        { id: project, role: "active", source: project, writable: true, revision: "p", settings: {} },
+                        { id: project, role: "worktree", roles: ["worktree", "active"], source: project, writable: true, revision: "p", settings: {} },
                     ] } }),
                     writeSetting: async () => ({ ok: true, value: undefined }),
                     readProfiles: async () => {
@@ -1056,30 +1060,35 @@ describe("settings request invalidation", () => {
                 mounted.settings = mountSettings(root as unknown as HTMLElement, transport, undefined, undefined,
                     (scope, native, resolvedPolicy): void => {
                         resolved.push({ directory, scope, native, policy: resolvedPolicy })
+                        mounted.profiles?.()
                         if (scope) mounted.profiles = mountProfiles(profilesRoot as unknown as HTMLElement, transport, new Map(), scope)
                     }, sections as unknown as { settings: HTMLElement; models: HTMLElement; credentials: HTMLElement; permissions: HTMLElement })
             },
         })
         transition.change("directory-one")
         await flushPromises()
-        expect(resolved).toEqual([{ directory: "directory-one", scope: policy === "auto" ? "project-one" : "global", native: policy === "windows", policy }])
+        expect(resolved).toEqual([{ directory: "directory-one", scope: "$applied", native: policy === "windows", policy }])
+        selectSettingsScope(sections.settings, "project-one")
+        await flushPromises()
+        expect(resolved.at(-1)?.scope).toBe(policy === "auto" ? "project-one" : "global")
         selectProfileId(profilesRoot, "rest", "synthetic")
         const secret = find(profilesRoot, (node): boolean => node.dataset.autochamberPrivate === "authorization")
         if (!secret) throw new Error("Private field unavailable")
         secret.value = "synthetic-private"
-        selectSettingsScope(sections.settings, "project-one")
         selectSettingsScope(sections.models, "global")
+        await flushPromises()
         selectSettingsScope(sections.permissions, "$applied")
+        await flushPromises()
         expect(activations).toEqual(["directory-one"])
-        expect(resolved).toEqual([{ directory: "directory-one", scope: policy === "auto" ? "project-one" : "global", native: policy === "windows", policy }])
-        expect(profileReads).toBe(1)
-        expect(find(profilesRoot, (node): boolean => node.dataset.autochamberPrivate === "authorization")).toBe(secret)
-        expect(secret.value).toBe("synthetic-private")
+        expect(resolved.map((item): string | undefined => item.scope)).toEqual(["$applied",
+            policy === "auto" ? "project-one" : "global", "global", "$applied"])
+        expect(profileReads).toBe(4)
+        expect(secret.value).toBe("")
         transition.change("directory-two")
         await flushPromises()
         expect(activations).toEqual(["directory-one", "directory-two"])
-        expect(resolved[1]).toEqual({ directory: "directory-two", scope: policy === "auto" ? "project-two" : "global", native: policy === "windows", policy })
-        expect(profileReads).toBe(2)
+        expect(resolved.at(-1)).toEqual({ directory: "directory-two", scope: "$applied", native: policy === "windows", policy })
+        expect(profileReads).toBe(5)
         mounted.profiles?.()
         mounted.settings?.()
     })
@@ -1448,6 +1457,7 @@ describe("settings request invalidation", () => {
             const profileWrites: unknown[] = []
             let settingsReads = 0
             let profileReads = 0
+            let recoveryStart = Number.POSITIVE_INFINITY
             const transport: AutoChamberTransport = {
                 readSettings: async () => {
                     settingsReads++
@@ -1466,8 +1476,8 @@ describe("settings request invalidation", () => {
                 writeSetting: async (request) => { settingWrites.push(request); return policyWrite.promise },
                 readProfiles: async () => {
                     profileReads++
-                    if (profileReads === 2 && catalogFailure === "failure") return { ok: false, issue: { code: "unavailable" } }
-                    const policy = profileReads === 1 || (profileReads === 2 && catalogFailure === "mismatch") ? "auto" : "text"
+                    if (profileReads === recoveryStart + 1 && catalogFailure === "failure") return { ok: false, issue: { code: "unavailable" } }
+                    const policy = profileReads <= recoveryStart || (profileReads === recoveryStart + 1 && catalogFailure === "mismatch") ? "auto" : "text"
                     return { ok: true, value: { profiles: [], writable: true, issues: [], plaintextDisposition: "unknown",
                         policy, createDestination: "text", providers: [{ provider: "text", supported: true, writable: true, issues: [] }] } }
                 },
@@ -1481,6 +1491,8 @@ describe("settings request invalidation", () => {
             }
             await flushPromises()
             selectSettingsScope(node("settings-content"), "project")
+            await flushPromises()
+            recoveryStart = profileReads
             const policy = find(node("credentials-content"), (item): boolean => item.dataset.draftKey === "New credentials.provider")
             if (!policy) throw new Error("Credential policy unavailable")
             policy.value = "text"
@@ -1513,7 +1525,7 @@ describe("settings request invalidation", () => {
             refresh.click()
             await flushPromises()
             expect(settingsReads).toBe(3)
-            expect(profileReads).toBe(2)
+            expect(profileReads).toBe(recoveryStart + 1)
             expect(refresh.disabled).toBe(false)
             expect(node("profiles-refresh-status").textContent).toContain("Refresh settings and profiles")
             expect(find(node("settings-root"), (item): boolean => item.attributes.get("aria-label") === "Settings status")?.textContent).toBe("")
@@ -1525,7 +1537,7 @@ describe("settings request invalidation", () => {
                 refresh.click()
                 await flushPromises()
                 expect(settingsReads).toBe(4)
-                expect(profileReads).toBe(3)
+                expect(profileReads).toBe(recoveryStart + 2)
                 expect(refresh.disabled).toBe(false)
                 expect(find(node("settings-root"), (item): boolean => item.attributes.get("aria-label") === "Settings status")?.textContent)
                     .toBe("This item is unavailable. Retry refresh before writing.")
@@ -1536,7 +1548,7 @@ describe("settings request invalidation", () => {
             refresh.click()
             await flushPromises()
             expect(settingsReads).toBe(catalogFailure === "failure" ? 4 : 5)
-            expect(profileReads).toBe(catalogFailure === "failure" ? 3 : 4)
+            expect(profileReads).toBe(recoveryStart + (catalogFailure === "failure" ? 2 : 3))
             expect(refresh.disabled).toBe(false)
             expect(node("profiles-refresh-status").textContent).toBe("")
             expect(node("profiles-scope").disabled).toBe(false)
@@ -1612,6 +1624,7 @@ describe("settings request invalidation", () => {
                 selectProfileId(node("profiles-root"), "rest", "synthetic")
                 expect(find(node("profiles-root"), (item): boolean => item.tag === "form")).toBeUndefined()
                 selectSettingsScope(node("settings-content"), "project")
+                await flushPromises()
                 selectProfileId(node("profiles-root"), "rest", "synthetic")
                 expect(find(node("profiles-root"), (item): boolean => item.tag === "form")).toBeDefined()
             } else {
@@ -1649,6 +1662,68 @@ describe("settings request invalidation", () => {
         },
     )
 
+    test("scope changes isolate profile drafts and clear secret inputs", async () => {
+        const scopes: string[] = []
+        const transport: AutoChamberTransport = {
+            readSettings: async () => ({ ok: true, value: { activeScopeId: "worktree", scopes: [
+                { id: "global", role: "global", source: "global", writable: true, revision: "g1",
+                    settings: { credentialsProvider: { state: "local", raw: "text", effective: "text" } } },
+                { id: "worktree", role: "worktree", roles: ["worktree", "active"], source: "local", writable: true, revision: "w1", settings: {} },
+            ] } }),
+            writeSetting: async () => ({ ok: true, value: undefined }),
+            readProfiles: async () => ({ ok: true, value: { profiles: [], writable: true, issues: [], plaintextDisposition: "required",
+                policy: "text", createDestination: "text", providers: [{ provider: "text", supported: true, writable: true, issues: [] }] } }),
+            writeProfile: async () => ({ ok: true, value: undefined }),
+        }
+        const fixture = mainFixture(transport, false, (scopeId): void => { if (scopeId) scopes.push(scopeId) })
+        const settings = fixture.nodes.get("settings-content")!
+        const profiles = fixture.nodes.get("profiles-root")!
+        await flushPromises()
+        expect(scopes.at(-1)).toBe("$applied")
+        selectSettingsScope(settings, "worktree")
+        await flushPromises()
+        selectProfileId(profiles, "ssh", "server")
+        const host = find(profiles, (item): boolean => item.attributes.get("aria-label") === "New Host")
+        const password = find(profiles, (item): boolean => item.dataset.autochamberPrivate === "password")
+        if (!host || !password) throw new Error("Profile inputs unavailable")
+        host.value = "local-host"
+        host.trigger("input")
+        password.value = "private-canary"
+        selectSettingsScope(settings, "global")
+        await flushPromises()
+        expect(password.value).toBe("")
+        expect(scopes.at(-1)).toBe("global")
+        selectProfileId(profiles, "ssh", "server")
+        expect(find(profiles, (item): boolean => item.attributes.get("aria-label") === "New Host")?.value).toBe("")
+        selectSettingsScope(settings, "worktree")
+        await flushPromises()
+        expect(scopes.at(-1)).toBe("worktree")
+        expect(find(profiles, (item): boolean => item.attributes.get("aria-label") === "New Host")?.value).toBe("local-host")
+        expect(find(profiles, (item): boolean => item.dataset.autochamberPrivate === "password")?.value).toBe("")
+        fixture.dispose()
+    })
+
+    test("main keeps profiles read-only in Applied Settings for native providers", async () => {
+        const transport: AutoChamberTransport = {
+            readSettings: async () => ({ ok: true, value: { scopes: [
+                { id: "global", role: "global", source: "global", writable: true, revision: "g1",
+                    settings: { credentialsProvider: { state: "local", raw: "windows", effective: "windows" } } },
+            ] } }),
+            writeSetting: async () => ({ ok: true, value: undefined }),
+            readProfiles: async () => ({ ok: true, value: { profiles: [], writable: true, issues: [], plaintextDisposition: "unknown",
+                policy: "windows", createDestination: "windows",
+                providers: [{ provider: "windows", supported: true, writable: true, issues: [] }] } }),
+            writeProfile: async () => ({ ok: true, value: undefined }),
+        }
+        const fixture = mainFixture(transport)
+        await flushPromises()
+        const profiles = fixture.nodes.get("profiles-root")!
+        expect(fixture.nodes.get("profiles-read-only")!.hidden).toBe(false)
+        selectProfileId(profiles, "rest", "synthetic")
+        expect(find(profiles, (item): boolean => item.tag === "form")).toBeUndefined()
+        fixture.dispose()
+    })
+
     test("main cancels policy confirmation and disposes without writing or retaining private inputs", async () => {
         const settingWrites: unknown[] = []
         const transport: AutoChamberTransport = {
@@ -1667,6 +1742,7 @@ describe("settings request invalidation", () => {
         const credentials = fixture.nodes.get("credentials-content")!
         await flushPromises()
         selectSettingsScope(fixture.nodes.get("settings-content")!, "project")
+        await flushPromises()
         selectProfileId(profiles, "rest", "synthetic")
         const secret = find(profiles, (item): boolean => item.dataset.autochamberPrivate === "authorization")
         if (!secret) throw new Error("Private input unavailable")
@@ -2552,7 +2628,7 @@ describe("settings request invalidation", () => {
             (scope): void => { resolved.push(scope) })
         await flushPromises()
         selectSettingsScope(root, "project")
-        expect(resolved).toEqual([undefined])
+        expect(resolved).toEqual([undefined, undefined])
         expect(find(root, (node): boolean => node.dataset.draftKey === "New credentials.provider")?.disabled).toBe(true)
         expect(texts(root)).toContain("Global credential policy scope is unavailable or read-only. Refresh settings and check global scope access and revision.")
         expect(writes).toEqual([])
@@ -2630,8 +2706,38 @@ describe("settings request invalidation", () => {
         selectSettingsScope(root, "project")
         selectSettingsScope(root, "canonical-global")
         selectSettingsScope(root, "$applied")
-        expect(resolved).toEqual([{ scope: "canonical-global", native: true }])
+        expect(resolved).toEqual([
+            { scope: "$applied", native: true }, { scope: "canonical-global", native: true },
+            { scope: "canonical-global", native: true }, { scope: "$applied", native: true },
+        ])
         expect(find(root, (node): boolean => node.dataset.draftKey === "New credentials.provider")?.value).toBe(native)
+        view()
+    })
+
+    test("resolves profile policy for the selected scope instead of the Applied policy", async () => {
+        const resolved: { scope: string | undefined; policy: ProviderPolicy | undefined }[] = []
+        const transport: AutoChamberTransport = {
+            readSettings: async () => ({ ok: true, value: { activeScopeId: "worktree", scopes: [
+                { id: "global", role: "global", source: "global", writable: true, revision: "g",
+                    settings: { credentialsProvider: { state: "local", raw: "windows", effective: "windows" } } },
+                { id: "worktree", role: "worktree", source: "local", writable: true, revision: "w",
+                    settings: { credentialsProvider: { state: "overridden", raw: "text", effective: "windows" } } },
+            ] } }),
+            writeSetting: async () => ({ ok: true, value: undefined }),
+            readProfiles: async () => ({ ok: false, issue: { code: "unavailable" } }),
+            writeProfile: async () => ({ ok: true, value: undefined }),
+        }
+        const root = new FakeElement()
+        const view = mountSettings(root as unknown as HTMLElement, transport, undefined, undefined,
+            (scope, _native, policy): void => { resolved.push({ scope, policy }) })
+        await flushPromises()
+        selectSettingsScope(root, "worktree")
+        selectSettingsScope(root, "global")
+        selectSettingsScope(root, "$applied")
+        expect(resolved).toEqual([
+            { scope: "$applied", policy: "windows" }, { scope: "worktree", policy: "text" },
+            { scope: "global", policy: "windows" }, { scope: "$applied", policy: "windows" },
+        ])
         view()
     })
 
@@ -2757,7 +2863,7 @@ describe("settings request invalidation", () => {
         settings()
     })
 
-    test.each(["windows", "auto"] as const)("preserves %s profile editor and secret on scope changes, then clears on confirmed directory change", async (policy) => {
+    test.each(["windows", "auto"] as const)("clears %s profile secrets when the resolved scope changes", async (policy) => {
         let profileReads = 0
         const transport: AutoChamberTransport = {
             readSettings: async () => ({ ok: true, value: { activeScopeId: "project", scopes: [
@@ -2778,35 +2884,25 @@ describe("settings request invalidation", () => {
         const profilesRoot = new FakeElement()
         const drafts = new Map<string, ProfileDraft>()
         const profileMount: { current?: ReturnType<typeof mountProfiles> } = {}
+        let mountedScope: string | undefined
         const settings = mountSettings(settingsRoot as unknown as HTMLElement, transport, undefined, undefined,
             (scope): void => {
-                if (scope && !profileMount.current) profileMount.current = mountProfiles(profilesRoot as unknown as HTMLElement, transport, drafts, scope)
+                if (scope === mountedScope) return
+                profileMount.current?.()
+                mountedScope = scope
+                profileMount.current = scope ? mountProfiles(profilesRoot as unknown as HTMLElement, transport, drafts, scope) : undefined
             })
+        await flushPromises()
+        selectSettingsScope(settingsRoot, "project")
         await flushPromises()
         selectProfileId(profilesRoot, "rest", "synthetic")
         const secret = find(profilesRoot, (node): boolean => node.dataset.autochamberPrivate === "authorization")
         if (!secret) throw new Error("Private field unavailable")
         secret.value = "synthetic-private"
-        selectSettingsScope(settingsRoot, "project")
         selectSettingsScope(settingsRoot, "canonical-global")
         selectSettingsScope(settingsRoot, "$applied")
-        expect(profileReads).toBe(1)
-        expect(find(profilesRoot, (node): boolean => node.dataset.autochamberPrivate === "authorization")).toBe(secret)
-        expect(secret.value).toBe("synthetic-private")
-        const transition = createDirectoryTransition({
-            hasSecrets: (): boolean => hasPrivateProfileInputs(profilesRoot as unknown as HTMLElement),
-            clearSecrets: (): void => clearPrivateProfileInputs(profilesRoot as unknown as HTMLElement),
-            suspend: (): void => {},
-            resume: (): void => {},
-            showWarning: (): void => {},
-            hideWarning: (): void => {},
-            activate: (): void => {},
-        })
-        transition.change("directory-one")
-        transition.change("directory-two")
-        expect(transition.waiting()).toBe(true)
-        expect(secret.value).toBe("synthetic-private")
-        transition.confirm()
+        await flushPromises()
+        expect(profileReads).toBe(policy === "auto" ? 4 : 3)
         expect(secret.value).toBe("")
         profileMount.current?.()
         settings()
@@ -4321,7 +4417,7 @@ describe("settings request invalidation", () => {
         picker.trigger("change")
         reads[1].resolve({ ok: true, value: snapshot })
         await Promise.resolve()
-        expect(resolved).toEqual(["scope-a", "scope-a"])
+        expect(resolved).toEqual(["$applied", "scope-a", "scope-a"])
         expect(reads).toHaveLength(2)
         const current = find(root, (node): boolean => node.tag === "select"
             && node.children.some((option): boolean => option.value === "scope-b"))
@@ -4444,7 +4540,7 @@ describe("settings request invalidation", () => {
         expect(texts(toastRegion)).not.toContain("Settings refreshed")
         expect(drafts.get("scope-a")?.get("New autocode.memory.directory")).toBe("synthetic-draft")
         expect(find(root, (node): boolean => node.dataset.draftKey === "New autocode.memory.directory")?.disabled).toBe(true)
-        expect(resolved).toEqual([{ scope: "global", native: true }])
+        expect(resolved).toEqual([{ scope: "$applied", native: true }, { scope: "global", native: true }])
         refresh.click()
         await flushPromises()
         const second = find(root, (node): boolean => node.dataset.scopePicker === "true")
@@ -4459,7 +4555,10 @@ describe("settings request invalidation", () => {
             expect(find(root, (node): boolean => node.attributes.get("aria-label") === "Settings status")?.textContent)
                 .toContain("Scope selection was not applied; refresh and choose a scope again.")
         }
-        expect(resolved).toEqual([{ scope: "global", native: true }, { scope: "global", native: true }])
+        expect(resolved).toEqual([
+            { scope: "$applied", native: true }, { scope: "global", native: true }, { scope: "global", native: true },
+            ...(target === "valid" ? [{ scope: "global", native: true }] : []),
+        ])
         expect(drafts.get("scope-a")?.get("New autocode.memory.directory")).toBe("synthetic-draft")
         expect(writes).toEqual([])
         view()
@@ -6186,7 +6285,7 @@ describe("settings request invalidation", () => {
             selectProfileId(root, item.kind.toLowerCase() as "rest" | "ssh" | "db", "synthetic")
             const privateInputs = root.querySelectorAll('input[data-autochamber-private], input[type="password"]')
             expect(privateInputs.map((input): string => input.dataset.autochamberPrivate).sort()).toEqual([...item.fields].sort())
-            expect(privateInputs.every((input): boolean => input.type === "password")).toBe(true)
+            expect(privateInputs.every((input): boolean => input.type === (item.kind === "DB" ? "text" : "password"))).toBe(true)
             for (const input of privateInputs) input.value = "example"
             privateInputs[0].type = "text"
             const nonprivate = find(root, (node): boolean => node.attributes.get("aria-label") === "New Username")

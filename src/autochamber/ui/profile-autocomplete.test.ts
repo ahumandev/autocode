@@ -383,7 +383,7 @@ describe("credential profile autocomplete", (): void => {
         dispose()
     })
 
-    test("masks DB connection and password while allowing updates", async (): Promise<void> => {
+    test("shows DB connection and text-provider password while allowing updates", async (): Promise<void> => {
         const writes: ProfileWrite[] = []
         const root = new FakeElement()
         const dispose = mountProfiles(root as unknown as HTMLElement, service(snapshot, writes))
@@ -394,10 +394,10 @@ describe("credential profile autocomplete", (): void => {
         expect(all(form, (node): boolean => node.type === "checkbox")).toHaveLength(1)
         const connection = control(root, "New Connection")
         expect(connection.value).toBe("")
-        expect(connection.type).toBe("password")
+        expect(connection.type).toBe("text")
         expect(control(root, "New Username").value).toBe("operator")
         const password = control(root, "New Password")
-        expect(password.type).toBe("password")
+        expect(password.type).toBe("text")
         expect(password.value).toBe("")
         const action = control(root, "Action for Connection")
         action.value = "clear"
@@ -450,7 +450,7 @@ describe("credential profile autocomplete", (): void => {
         const input = control(root, `New ${secret}`)
         expect(input.value).toBe("")
         expect(input.placeholder).toContain("configured; unchanged")
-        expect(input.type).toBe("password")
+        expect(input.type).toBe(kind === "db" ? "text" : "password")
         expect(input.disabled).toBe(true)
         const action = control(root, `Action for ${secret}`)
         action.value = "set"
@@ -650,7 +650,7 @@ describe("credential profile autocomplete", (): void => {
         expect(all(form, (node): boolean => node.textContent === "Confirm this profile write.")).toHaveLength(0)
         for (const field of fields) {
             const input = control(form, `New ${field}`)
-            expect(input.type).toBe(field === "Authorization" || field === "Connection" ? "password" : "text")
+            expect(input.type).toBe(field === "Authorization" ? "password" : "text")
             expect(input.disabled).toBe(false)
             input.value = value
             input.trigger("input")

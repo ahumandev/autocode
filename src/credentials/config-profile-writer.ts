@@ -5,7 +5,7 @@ import { TextDecoder } from "node:util"
 import { applyEdits, findNodeAtLocation, modify, parseTree, visit, type Node, type ParseError } from "jsonc-parser/lib/esm/main.js"
 import { resolveOpenCodePaths } from "../utils/paths"
 import { normalizeCredentialId } from "./lookup"
-import { MAX_PLAINTEXT_STORE_BYTES, resolvePlaintextCredentialStorePath } from "./plaintext"
+import { MAX_PLAINTEXT_STORE_BYTES, resolvePlaintextCredentialStorePath, resolveTextCredentialStorePath } from "./plaintext"
 import {
     acquireProvisionLock, readGuardedPosixFile, releaseOwnedFile, sanitizeProvisionError, withProvisionGate,
 } from "./provision"
@@ -17,6 +17,7 @@ import { runWindowsCredentialOperation } from "./windows-process"
 export type ConfigProfileRevision = string
 export type ConfigProfileTarget = { provider: CredentialProviderName; kind: CredentialKind; id: string }
 export type ConfigProfileWriteResult = { status: "written"; revision: ConfigProfileRevision } | { status: "drift" }
+export type ConfigProfileScope = { worktree: string }
 
 function copyWindowsPin(pin: Readonly<WindowsProfilePin> | undefined): WindowsProfilePin | undefined {
     if (pin === undefined) return undefined
@@ -32,7 +33,7 @@ function copyWindowsPin(pin: Readonly<WindowsProfilePin> | undefined): WindowsPr
 
 export class ConfigProfileWriteError extends Error {
     constructor(readonly reason: "changed" | "comments") {
-        super(reason === "changed" ? "Global credential configuration changed before commit."
+        super(reason === "changed" ? "Credential configuration changed before commit."
             : "Credential configuration edit would remove comments.")
         this.name = "ConfigProfileWriteError"
     }
@@ -42,12 +43,20 @@ function revision(contents: string | undefined): ConfigProfileRevision {
     return contents === undefined ? "missing" : createHash("sha256").update(contents, "utf8").digest("hex")
 }
 
-async function globalPath(): Promise<string> {
+async function globalPath(provider?: "text"): Promise<string> {
     const root = resolveOpenCodePaths().globalConfigRoot
     if (!isAbsolute(root)) throw new CredentialError("invalid")
-    const store = await resolvePlaintextCredentialStorePath()
+    if (provider !== undefined && provider !== "text") throw new CredentialError("invalid")
+    const store = provider === "text" ? await resolveTextCredentialStorePath() : await resolvePlaintextCredentialStorePath()
     if (dirname(dirname(store)) !== resolve(root)) throw new CredentialError("denied")
     return join(resolve(root), "autocode.jsonc")
+}
+
+async function configPath(provider?: "text", scope?: ConfigProfileScope): Promise<string> {
+    if (scope === undefined) return globalPath(provider)
+    if (provider !== "text" || typeof scope.worktree !== "string" || !scope.worktree.isWellFormed()
+        || scope.worktree.includes("\0") || !isAbsolute(scope.worktree)) throw new CredentialError("invalid")
+    return join(resolve(scope.worktree), ".opencode", "autocode.jsonc")
 }
 
 function parseDocument(contents: string): Node {
@@ -143,10 +152,13 @@ function sanitized(error: unknown): Error {
     return sanitizeProvisionError(error)
 }
 
-export async function readConfigProfileRevision(pin?: Readonly<WindowsProfilePin>): Promise<ConfigProfileRevision> {
+export async function readConfigProfileRevision(
+    pin?: Readonly<WindowsProfilePin>, provider?: "text" | "native", scope?: ConfigProfileScope,
+): Promise<ConfigProfileRevision> {
     try {
         const suppliedPin = copyWindowsPin(pin)
-        const path = await globalPath()
+        if (provider !== undefined && provider !== "text" && provider !== "native") throw new CredentialError("invalid")
+        const path = await configPath(provider === "text" || (provider === undefined && suppliedPin === undefined) ? "text" : undefined, scope)
         const effectivePin = suppliedPin ?? (process.platform === "win32" ? await getWindowsProfilePin() : undefined)
         const snapshot = await readRevision(path, effectivePin)
         if (snapshot.contents !== undefined) parseDocument(snapshot.contents)
@@ -157,42 +169,43 @@ export async function readConfigProfileRevision(pin?: Readonly<WindowsProfilePin
 }
 
 export async function setConfigProfile(
-    target: ConfigProfileTarget, profile: unknown, expected: ConfigProfileRevision, pin?: Readonly<WindowsProfilePin>,
+    target: ConfigProfileTarget, profile: unknown, expected: ConfigProfileRevision, pin?: Readonly<WindowsProfilePin>, scope?: ConfigProfileScope,
 ): Promise<ConfigProfileWriteResult> {
     try {
-        return await mutate(target, checkedProfile(target, profile), expected, pin)
+        return await mutate(target, checkedProfile(target, profile), expected, pin, scope)
     } catch (error: unknown) {
         throw sanitized(error)
     }
 }
 
 export async function deleteConfigProfile(
-    target: ConfigProfileTarget, expected: ConfigProfileRevision, pin?: Readonly<WindowsProfilePin>,
+    target: ConfigProfileTarget, expected: ConfigProfileRevision, pin?: Readonly<WindowsProfilePin>, scope?: ConfigProfileScope,
 ): Promise<ConfigProfileWriteResult> {
     try {
-        return await mutate(target, undefined, expected, pin)
+        return await mutate(target, undefined, expected, pin, scope)
     } catch (error: unknown) {
         throw sanitized(error)
     }
 }
 
 async function mutate(
-    target: ConfigProfileTarget, value: unknown, expected: string, pin?: Readonly<WindowsProfilePin>,
+    target: ConfigProfileTarget, value: unknown, expected: string, pin?: Readonly<WindowsProfilePin>, scope?: ConfigProfileScope,
 ): Promise<ConfigProfileWriteResult> {
     const suppliedPin = copyWindowsPin(pin)
     const targetPath = checkedTarget(target)
     if (typeof expected !== "string" || (expected !== "missing" && !/^[0-9a-f]{64}$/.test(expected))) {
         throw new CredentialError("invalid")
     }
-    const path = await globalPath()
-    if (process.platform === "win32") return mutateWindows(path, targetPath, value, expected, suppliedPin)
+    const provider = target.provider === "text" ? "text" : undefined
+    const path = await configPath(provider, scope)
+    if (process.platform === "win32") return mutateWindows(path, targetPath, value, expected, provider, suppliedPin, scope)
     await readRevision(path)
     let outcome: ConfigProfileWriteResult = { status: "drift" }
     await withProvisionGate(path, async (): Promise<void> => {
         const lock = await acquireProvisionLock(join(dirname(path), ".autocode-config-profiles.lock"))
         let committed = false
         try {
-            if (await globalPath() !== path) throw new CredentialError("denied")
+            if (await configPath(provider, scope) !== path) throw new CredentialError("denied")
             const before = await readRevision(path)
             if (before.revision !== expected) throw new ConfigProfileWriteError("changed")
             const contents = edit(before.contents ?? "{}", targetPath, value)
@@ -207,7 +220,7 @@ async function mutate(
                 }
                 await file.writeFile(contents, "utf8")
                 await file.sync()
-                if (await globalPath() !== path || (await readRevision(path)).revision !== expected) {
+                if (await configPath(provider, scope) !== path || (await readRevision(path)).revision !== expected) {
                     throw new ConfigProfileWriteError("changed")
                 }
                 // External writers can still race between the final revision check and rename.
@@ -239,16 +252,17 @@ async function mutate(
 }
 
 async function mutateWindows(
-    path: string, targetPath: string[], value: unknown, expected: string, suppliedPin?: WindowsProfilePin,
+    path: string, targetPath: string[], value: unknown, expected: string, provider: "text" | undefined,
+    suppliedPin?: WindowsProfilePin, scope?: ConfigProfileScope,
 ): Promise<ConfigProfileWriteResult> {
     const pin = suppliedPin ?? await getWindowsProfilePin()
     let outcome: ConfigProfileWriteResult = { status: "drift" }
     await withProvisionGate(path, async (): Promise<void> => {
-        if (await globalPath() !== path) throw new CredentialError("denied")
+        if (await configPath(provider, scope) !== path) throw new CredentialError("denied")
         const before = await readRevision(path, pin)
         if (before.revision !== expected) throw new ConfigProfileWriteError("changed")
         const contents = edit(before.contents ?? "{}", targetPath, value)
-        if (await globalPath() !== path) throw new CredentialError("denied")
+        if (await configPath(provider, scope) !== path) throw new CredentialError("denied")
         const bytes = Buffer.from(contents, "utf8")
         try {
             try {
@@ -257,9 +271,9 @@ async function mutateWindows(
                     authenticationId: pin.authenticationId, expectedStamp: expected === "missing" ? expected : expected.toUpperCase(),
                 }, { expectedSid: pin.sid })
                 if (result.status !== "ok") return
-                if (await globalPath() !== path) return
+                if (await configPath(provider, scope) !== path) return
                 const after = await readRevision(path, pin)
-                if (after.revision === revision(contents) && await globalPath() === path) {
+                if (after.revision === revision(contents) && await configPath(provider, scope) === path) {
                     outcome = { status: "written", revision: after.revision }
                 }
             } catch {

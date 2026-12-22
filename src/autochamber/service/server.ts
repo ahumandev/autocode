@@ -8,8 +8,7 @@ export const MAX_SERVICE_JSON_BYTES = 64 * 1024;
 
 type JsonObject = Record<string, unknown>;
 type HandlerResult = JsonObject | AutoChamberServiceResponse | Promise<JsonObject | AutoChamberServiceResponse>;
-type ReadHandler = () => HandlerResult;
-type SettingsReadHandler = (directory?: string) => HandlerResult;
+type SettingsReadHandler = (directory?: string, scopeId?: string) => HandlerResult;
 type WriteHandler = (body: JsonObject) => HandlerResult;
 
 export class AutoChamberServiceResponse {
@@ -19,7 +18,7 @@ export class AutoChamberServiceResponse {
 export interface AutoChamberServiceHandlers {
   getSettings?: SettingsReadHandler;
   patchSettings?: WriteHandler;
-  listProfiles?: ReadHandler;
+  listProfiles?: SettingsReadHandler;
   createProfile?: WriteHandler;
   patchProfile?: WriteHandler;
   deleteProfile?: WriteHandler;
@@ -176,7 +175,7 @@ async function handleRequest(
   }
   const queryIndex = url?.indexOf("?") ?? -1;
   const path = queryIndex < 0 ? url : url?.slice(0, queryIndex);
-  if (queryIndex >= 0 && (!["/settings", "/directories"].includes(path ?? "") || request.method !== "GET")) {
+  if (queryIndex >= 0 && (!["/settings", "/directories", "/profiles"].includes(path ?? "") || request.method !== "GET")) {
     respondError(request, response, 404);
     return;
   }
@@ -203,24 +202,32 @@ async function handleRequest(
       return;
     }
     let directory: string | undefined;
+    let scopeId: string | undefined;
     if (queryIndex >= 0 && url !== undefined) {
       const query = url.slice(queryIndex + 1);
-      if (!query.startsWith("directory=") || query.includes("&")) {
-        respondError(request, response, 400);
-        return;
-      }
       try {
-        directory = decodeURIComponent(query.slice("directory=".length).replace(/\+/g, " "));
+        const keys = new Set<string>();
+        for (const entry of query.split("&")) {
+          const separator = entry.indexOf("=");
+          const key = separator < 0 ? "" : entry.slice(0, separator);
+          if (path === "/profiles" && key !== "directory" && key !== "scopeId") {
+            respondError(request, response, 404);
+            return;
+          }
+          if ((key !== "directory" && (path !== "/profiles" || key !== "scopeId")) || keys.has(key)) throw new Error();
+          keys.add(key);
+          const value = decodeURIComponent(entry.slice(separator + 1).replace(/\+/g, " "));
+          if (!value) throw new Error();
+          if (key === "directory") directory = value;
+          else scopeId = value;
+        }
+        if (path === "/profiles" && scopeId === undefined) throw new Error();
       } catch {
         respondError(request, response, 400);
         return;
       }
-      if (directory === "") {
-        respondError(request, response, 400);
-        return;
-      }
     }
-    respondHandler(response, route.status, await route.read(directory));
+    respondHandler(response, route.status, await route.read(directory, scopeId));
     return;
   }
 

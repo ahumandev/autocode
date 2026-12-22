@@ -10,7 +10,7 @@ import {
     MAX_PLAINTEXT_STORE_BYTES,
     parsePlaintextCredentialStore,
     readPlaintextCredentialStore,
-    resolvePlaintextCredentialStorePath,
+    resolveTextCredentialStorePath,
     serializePlaintextCredentialStore,
     type PlaintextCredentialOptions,
     type PlaintextCredentialStore,
@@ -431,7 +431,7 @@ const windowsPlaintextSnapshots = new WeakMap<CredentialProvider, {
 
 export async function createPinnedWindowsPlaintextProvider(pin: Readonly<WindowsProfilePin>): Promise<CredentialProvider> {
     const snapshotPin = { sid: pin.sid, authenticationId: pin.authenticationId }
-    const storePath = await resolvePlaintextCredentialStorePath({ expectedSid: snapshotPin.sid })
+    const storePath = await resolveTextCredentialStorePath({ expectedSid: snapshotPin.sid })
     const response = await runWindowsCredentialOperation({
         operation: "profile-file-read", path: storePath, authenticationId: snapshotPin.authenticationId,
     }, { expectedSid: snapshotPin.sid })
@@ -510,7 +510,7 @@ async function mutatePinnedWindowsPlaintextProfile(
     Object.defineProperty(store.profiles, kind, { value: profiles, enumerable: true, writable: true, configurable: true })
     const bytes = Buffer.from(serializePlaintextCredentialStore(store), "utf8")
     try {
-        if (await resolvePlaintextCredentialStorePath({ expectedSid: pin.sid }) !== snapshot.path) throw new CredentialError("denied")
+        if (await resolveTextCredentialStorePath({ expectedSid: pin.sid }) !== snapshot.path) throw new CredentialError("denied")
         const response = await runWindowsCredentialOperation({
             operation: "profile-file-write", path: snapshot.path, authenticationId: pin.authenticationId,
             expectedStamp: snapshot.stamp, payload: bytes.toString("base64"),
@@ -523,7 +523,7 @@ async function mutatePinnedWindowsPlaintextProfile(
 
 async function readGuardedPlaintextStore(options: PlaintextCredentialOptions): Promise<PlaintextCredentialStoreReadResult> {
     try {
-        const storePath = await resolvePlaintextCredentialStorePath(options)
+        const storePath = await resolveTextCredentialStorePath(options)
         const raw = process.platform === "win32"
             ? await readSecureWindowsFile(storePath, MAX_PLAINTEXT_STORE_BYTES, { expectedSid: options.expectedSid })
             : await readGuardedPosixFile(storePath)
@@ -565,14 +565,14 @@ async function mutatePlaintextProfile(
         const settings = copyProvisionOptions(options)
         const precondition = preparePlaintextGuard(kind, normalizedId, guard)
         if (remove && precondition?.status !== "found") throw new CredentialError("invalid")
-        const storePath = await resolvePlaintextCredentialStorePath(settings)
+        const storePath = await resolveTextCredentialStorePath(settings)
         const parent = path.dirname(storePath)
         const pinnedOptions: PlaintextCredentialOptions = {
             globalConfigRoot: path.dirname(parent),
             expectedSid: settings.expectedSid,
         }
         await withProvisionGate(storePath, async (): Promise<void> => {
-            await resolvePlaintextCredentialStorePath(pinnedOptions)
+            await resolveTextCredentialStorePath(pinnedOptions)
             if (process.platform === "win32") {
                 // Unique names avoid cross-process replacement collisions before the store lock exists.
                 const initializerPath = path.join(parent, `${PLAINTEXT_PROVISION_INITIALIZER_PREFIX}${randomBytes(8).toString("base64url")}`)
@@ -614,7 +614,7 @@ async function mutatePlaintextProfile(
                     configurable: true,
                 })
                 const contents = serializePlaintextCredentialStore(store)
-                await resolvePlaintextCredentialStorePath(pinnedOptions)
+                await resolveTextCredentialStorePath(pinnedOptions)
                 if (process.platform === "win32") {
                     await writeSecureWindowsFile(storePath, contents, MAX_PLAINTEXT_STORE_BYTES, { expectedSid: settings.expectedSid })
                 } else {

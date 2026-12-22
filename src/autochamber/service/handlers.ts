@@ -1,11 +1,11 @@
-import { loadAutocodeConfigDetails } from "../../config.js";
+import { enumerateAutocodeConfigCandidates, loadAutocodeConfigDetails } from "../../config.js";
 import type { CredentialProviderPolicy } from "../../credentials/types.js";
 import {
   createCredentialProfileService,
   type CredentialServiceErrorCode,
   type CredentialServiceResult,
 } from "../credentials.js";
-import { readSettings, SettingsError, updateSettings, type SettingsErrorCode } from "../settings.js";
+import { readSettings, settingsScopeId, SettingsError, updateSettings, type SettingsErrorCode } from "../settings.js";
 import {
   AutoChamberContextInputError,
   resolveAutoChamberSettingsContext,
@@ -74,6 +74,46 @@ export function createAutoChamberServiceHandlers(bootstrap: AutoChamberServiceBo
       return details.config.credentials.provider;
     },
   });
+  const scopedProfiles = new Map<string, ReturnType<typeof createCredentialProfileService>>();
+  async function selectedProfiles(directory: unknown, scopeId: unknown): Promise<ReturnType<typeof createCredentialProfileService>> {
+    if (directory !== undefined && (typeof directory !== "string" || directory.length === 0)) throw new AutoChamberContextInputError();
+    if (scopeId === undefined && directory === undefined) return profiles;
+    if (typeof scopeId !== "string") throw new AutoChamberContextInputError();
+    const resolved = await resolveAutoChamberSettingsContext(directory as string | undefined, bootstrap);
+    const candidate = scopeId === "$applied" ? undefined : enumerateAutocodeConfigCandidates(resolved.context)
+      .find((item): boolean => settingsScopeId(item.path) === scopeId);
+    if (scopeId !== "$applied" && (!candidate || (!candidate.roles.includes("global") && !candidate.roles.includes("worktree")))) {
+      throw new AutoChamberContextInputError();
+    }
+    if (candidate?.roles.includes("global")) return profiles;
+    const scope = candidate === undefined ? { kind: "applied" as const, ...resolved.context }
+      : { kind: "worktree" as const, worktree: candidate.scopeRoot };
+    const key = candidate?.path ?? JSON.stringify(["$applied", resolved.context]);
+    let service = scopedProfiles.get(key);
+    if (!service) {
+      if (scopedProfiles.size >= 128) scopedProfiles.clear();
+      service = createCredentialProfileService({ scope });
+      scopedProfiles.set(key, service);
+    }
+    return service;
+  }
+  async function profileMutation(
+    body: Record<string, unknown>, keys: readonly string[],
+    operation: "createCredentialProfile" | "updateCredentialProfile" | "deleteCredentialProfile",
+  ): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
+    if (!allowedKeys(body, [...keys, "directory", "scopeId"]) || typeof body.scopeId !== "string") {
+      return credentialFailure("invalid_request");
+    }
+    try {
+      const service = await selectedProfiles(body.directory, body.scopeId);
+      const { directory: _directory, scopeId: _scopeId, ...input } = body;
+      if (operation === "createCredentialProfile") return credentialResult(await service.createCredentialProfile(input));
+      if (operation === "updateCredentialProfile") return credentialResult(await service.updateCredentialProfile(input));
+      return credentialResult(await service.deleteCredentialProfile(input));
+    } catch {
+      return credentialFailure("invalid_request");
+    }
+  }
   return {
     async getSettings(directory?: string): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
       try {
@@ -101,22 +141,21 @@ export function createAutoChamberServiceHandlers(bootstrap: AutoChamberServiceBo
         return settingsFailure(error);
       }
     },
-    async listProfiles(): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
-      return credentialResult(await profiles.listCredentialProfiles());
-    },
-    async createProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
-      if (!allowedKeys(body, ["kind", "id", "provider", "fields", "confirmPlaintext", "expectedPolicy"])) return credentialFailure("invalid_request");
-      return credentialResult(await profiles.createCredentialProfile(body));
-    },
-    async patchProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
-      if (!allowedKeys(body, ["kind", "id", "provider", "revision", "confirm", "fields", "confirmPlaintext"])) {
+    async listProfiles(directory?: string, scopeId?: string): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
+      try {
+        return credentialResult(await (await selectedProfiles(directory, scopeId)).listCredentialProfiles());
+      } catch {
         return credentialFailure("invalid_request");
       }
-      return credentialResult(await profiles.updateCredentialProfile(body));
+    },
+    async createProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
+      return profileMutation(body, ["kind", "id", "provider", "fields", "confirmPlaintext", "expectedPolicy"], "createCredentialProfile");
+    },
+    async patchProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
+      return profileMutation(body, ["kind", "id", "provider", "revision", "confirm", "fields", "confirmPlaintext"], "updateCredentialProfile");
     },
     async deleteProfile(body: Record<string, unknown>): Promise<Record<string, unknown> | AutoChamberServiceResponse> {
-      if (!allowedKeys(body, ["kind", "id", "provider", "revision", "confirm"])) return credentialFailure("invalid_request");
-      return credentialResult(await profiles.deleteCredentialProfile(body));
+      return profileMutation(body, ["kind", "id", "provider", "revision", "confirm"], "deleteCredentialProfile");
     },
   };
 }

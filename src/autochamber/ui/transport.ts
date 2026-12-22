@@ -198,7 +198,7 @@ export type ProfileSummary = {
         readonly issues: readonly UiIssue[]
         readonly fields: Readonly<Record<ProfileField<K>, boolean>>
         readonly values?: K extends "ssh" ? Readonly<Partial<Record<"host" | "username" | "port" | "keyfile" | "agent", string>>>
-            : K extends "db" ? Readonly<Partial<Record<"username", string>>> : never
+            : K extends "db" ? Readonly<Partial<Record<"connection" | "username" | "password", string>>> : never
         readonly provider?: ResolvedProvider
         readonly revision?: string
     }

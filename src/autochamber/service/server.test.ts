@@ -85,6 +85,19 @@ function expectSafe(result: HttpResult, status: number): void {
 }
 
 describe("AutoChamber service HTTP boundary", () => {
+  test("passes validated profile scope query to the handler", async () => {
+    const seen: [string | undefined, string | undefined][] = [];
+    await withServer({ listProfiles: (directory, scopeId): Record<string, unknown> => {
+      seen.push([directory, scopeId]);
+      return { ok: true };
+    } }, async (port): Promise<void> => {
+      expectSafe(await send(port, "/profiles?directory=%2Fsynthetic&scopeId=scope-id", "GET", AUTH), 200);
+      expect(seen).toEqual([["/synthetic", "scope-id"]]);
+      expectSafe(await send(port, "/profiles?scopeId=one&scopeId=two", "GET", AUTH), 400);
+      expect(seen).toHaveLength(1);
+    });
+  });
+
   test("authenticates directory browsing and returns only directories for absolute host paths", async () => {
     const root = await mkdtemp(join(tmpdir(), "autochamber-browse-"));
     try {
@@ -218,13 +231,13 @@ describe("AutoChamber service HTTP boundary", () => {
           if (result.status === undefined) throw new Error("Missing status");
           return { status: result.status, body: result.body };
         },
-      }, null);
+      }, null, (): boolean => true, "global");
       expect((await transport.readProfiles()).ok).toBe(true);
       if (!transport.deleteProfile) throw new Error("Delete unavailable");
       expect((await transport.deleteProfile({
         kind: "db", id: "DB", provider: "text", revision: "revision", confirmed: true,
       })).ok).toBe(true);
-      expect(calls).toEqual([{ kind: "db", id: "DB", provider: "text", revision: "revision", confirm: true }]);
+      expect(calls).toEqual([{ kind: "db", id: "DB", provider: "text", revision: "revision", confirm: true, scopeId: "global" }]);
     });
   });
 

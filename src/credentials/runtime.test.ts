@@ -16,7 +16,6 @@ const CHILD_TIMEOUT_MS = 30_000
 const MAX_CHILD_OUTPUT_BYTES = 65_536
 const TEMP_ROOT = tmpdir()
 const SECRET = "runtime-credential-secret-canary"
-const UNSAFE_LOCATION_MESSAGE = "Plaintext credential storage must use a private global configuration directory outside workspaces and Git repositories. Set OPENCODE_CONFIG_DIR to a private user directory."
 const KINDS: CredentialKind[] = ["ssh", "db", "rest"]
 const PROFILES = {
     ssh: { host: "  hôte.example.test  ", username: "plaintext-user", port: "0022", password: `${SECRET}:漢🧪\r\n\0` },
@@ -458,28 +457,30 @@ describe("runtime credential resolver on Windows", (): void => {
         })
     }, TEST_TIMEOUT_MS)
 
-    const unsafePolicies: CredentialProviderPolicy[] = ["auto", "text"]
-    for (const provider of unsafePolicies) {
-        test(`${provider} unsafe plaintext location returns fixed guidance without writes or leaks`, async (): Promise<void> => {
+    const workspacePolicies: CredentialProviderPolicy[] = ["auto", "text"]
+    for (const provider of workspacePolicies) {
+        test(`${provider} missing plaintext in a workspace returns missing without writes or warnings`, async (): Promise<void> => {
             await withTemporaryRoot(async (root: string): Promise<void> => {
                 const before = await snapshotTree(root)
                 await runIsolated(`
-                    ${isolatedIoGuard}
                     ${isolatedNativeProvider}
-                    forbidIo(true)
+                    ${isolatedWindowsFiles}
                     const { createRuntimeCredentialResolver } = await import(runtimePath)
                     const warnings = []
                     const root = ${JSON.stringify(root)}
-                    // Keep eval source locations outside the rejected configuration root.
-                    process.chdir(root)
                     const id = ${JSON.stringify(uniqueId())}
                     const provider = ${JSON.stringify(provider)}
-                    const resolver = createRuntimeCredentialResolver({ provider, globalConfigRoot: root, warn: (message) => warnings.push(message) })
-                    const error = await expectFailure(() => resolver.resolve("ssh", id), "unsafe_location", [id, root])
-                    expect(error.message).toBe(${JSON.stringify(UNSAFE_LOCATION_MESSAGE)})
-                    expect(nativeReads).toEqual(provider === "auto" ? [{ kind: "ssh", id }] : [])
-                    expect(warnings).toEqual([])
-                    expect(ioCalls).toEqual([])
+                    const previousCwd = process.cwd()
+                    try {
+                        process.chdir(root)
+                        const resolver = createRuntimeCredentialResolver({ provider, globalConfigRoot: root, warn: (message) => warnings.push(message) })
+                        await expectFailure(() => resolver.resolve("ssh", id), "missing", [id, root])
+                        expect(nativeReads).toEqual(provider === "auto" ? [{ kind: "ssh", id }] : [])
+                        expect(fileReads).toHaveLength(1)
+                        expect(warnings).toEqual([])
+                    } finally {
+                        process.chdir(previousCwd)
+                    }
                 `)
                 expect(await snapshotTree(root)).toBe(before)
             })

@@ -368,6 +368,16 @@ function parseAutocodeConfig(raw: string, path: string, parseCredentials: boolea
     return { externalDirectories, externalDirectoryPermissions, sandbox, memory, session, credentials }
 }
 
+function parseLocalCredentialPolicy(raw: string): CredentialPolicy | undefined {
+    const document: unknown = JSON.parse(stripJsoncComments(raw))
+    const root = isRecord(document) ? document : undefined
+    const ac = isRecord(root?.autocode) ? root.autocode : undefined
+    const source = ac && Object.hasOwn(ac, "credentials") ? ac.credentials : root?.credentials
+    if (source === undefined) return undefined
+    const policy = validateGlobalCredentialDocument(document)
+    return isRecord(source) && Object.hasOwn(source, "provider") ? policy : undefined
+}
+
 function addCandidate(candidates: string[], path: string): void {
     if (!candidates.includes(path)) {
         candidates.push(path)
@@ -621,7 +631,7 @@ async function resolveAutocodeConfig(
             if (detailed && group.editable) captureSelectableProviders(group.editable.path)
             continue
         }
-        if (!synthetic && group.editable?.roles.includes("global") && inspectCredentialProfilePresence(config.raw) === "present") {
+        if (!synthetic && group.editable && inspectCredentialProfilePresence(config.raw) === "present") {
             try {
                 if ((!detailed && fs !== defaultFs) || (detailed && detailedFs.readFileSync !== readFileSync)) {
                     throw new Error("Secure configuration read unavailable")
@@ -647,16 +657,20 @@ async function resolveAutocodeConfig(
                 documentParsed = true
             }
             parsed = parseAutocodeConfig(config.raw, config.path, synthetic || config.path === globalConfigPath)
+            if (!synthetic && group.editable && !group.editable.roles.includes("global")) {
+                parsed.credentials = parseLocalCredentialPolicy(config.raw)
+            }
             if (detailed && group.editable && !synthetic) {
                 const root = isRecord(document) ? document : undefined
                 const ac = isRecord(root?.autocode) ? root.autocode : undefined
                 const policy = ac && Object.hasOwn(ac, "credentials") ? ac.credentials : root?.credentials
                 const provider = isRecord(policy) ? policy.provider : undefined
                 candidates.push(hasPrivateCredentialData(document)
-                    ? { ...group.editable, state: "unreadable", ...(group.editable.roles.includes("global")
+                    ? { ...group.editable, state: "unreadable",
+                        ...(isCredentialProviderPolicy(provider) ? { credentialProvider: provider } : {}),
+                        ...(group.editable.roles.includes("global")
                         && inspectCredentialProfilePresence(config.raw) === "absent" && bytes
-                        ? { validity: "valid" as const, revision: settingsRevision(group.editable.path, bytes),
-                            ...(isCredentialProviderPolicy(provider) ? { credentialProvider: provider } : {}) } : {}) }
+                        ? { validity: "valid" as const, revision: settingsRevision(group.editable.path, bytes) } : {}) }
                     : { ...group.editable, state: "valid", bytes: bytes as Buffer, raw: config.raw, document })
             }
         } catch (error) {
