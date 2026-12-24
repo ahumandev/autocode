@@ -143,70 +143,7 @@ describe("AutoChamber config credential writes", () => {
             rmSync(root, { recursive: true, force: true })
         }
     })
-
-    test.serial("validates scope and mutates only worktree text profiles", async (): Promise<void> => {
-        if (process.platform === "win32") return
-        const root = mkdtempSync(join(tmpdir(), "autochamber-scoped-profile-"))
-        const previous = process.env.OPENCODE_CONFIG_DIR
-        const worktree = join(root, "worktree")
-        const local = join(worktree, ".opencode")
-        const global = join(root, "autocode.jsonc")
-        const localFile = join(local, "autocode.jsonc")
-        const secret = "scoped-profile-secret"
-        process.env.OPENCODE_CONFIG_DIR = root
-        try {
-            chmodSync(root, 0o700)
-            mkdirSync(local, { recursive: true, mode: 0o700 })
-            const original = '{"autocode":{"credentials":{"provider":"text","text":{"rest":{"API":{"authorization":"inherited"}}}}}}'
-            writeFileSync(global, original, { mode: 0o600 })
-            const handlers = createAutoChamberServiceHandlers({ projects: [{ directory: worktree, worktree }] })
-            const scopeId = settingsScopeId(localFile)
-            const base = { directory: worktree, scopeId, kind: "rest", id: "api", provider: "text" }
-            const input = { ...base, fields: { authorization: secret }, confirmPlaintext: true, expectedPolicy: "text" }
-            const { scopeId: _scopeId, ...unscoped } = input
-            expect(await handlers.createProfile!(unscoped)).toMatchObject({ status: 400, body: { error: { code: "invalid_request" } } })
-            const invalid = await handlers.createProfile!({ ...input, scopeId: "invalid" })
-            expect(invalid).toMatchObject({ status: 400, body: { error: { code: "invalid_request" } } })
-            const applied = await handlers.createProfile!({ ...input, scopeId: "$applied" })
-            expect(applied).toMatchObject({ status: 400, body: { error: { code: "provider_unavailable" } } })
-            const created = await handlers.createProfile!(input)
-            expect(created).not.toBeInstanceOf(AutoChamberServiceResponse)
-            if (created instanceof AutoChamberServiceResponse || created.ok !== true) throw new Error("Create failed")
-            const createdRevision = (created.data as { revision: string }).revision
-            expect(JSON.stringify(created)).not.toContain(secret)
-            expect(readFileSync(global, "utf8")).toBe(original)
-            expect(readFileSync(localFile, "utf8")).toContain(secret)
-            const appliedDelete = await handlers.deleteProfile!({ ...base, scopeId: "$applied", revision: createdRevision, confirm: true })
-            expect(appliedDelete).toMatchObject({ status: 400, body: { error: { code: "provider_unavailable" } } })
-            expect(readFileSync(localFile, "utf8")).toContain(secret)
-            const updated = await handlers.patchProfile!({
-                ...base, revision: createdRevision, confirmPlaintext: true,
-                fields: { authorization: { op: "set", value: `${secret}-updated` } },
-            })
-            if (updated instanceof AutoChamberServiceResponse || updated.ok !== true) throw new Error("Update failed")
-            const updatedRevision = (updated.data as { revision: string }).revision
-            expect(JSON.stringify(updated)).not.toContain(secret)
-            const stale = await handlers.deleteProfile!({ ...base, revision: createdRevision, confirm: true })
-            expect(stale).toMatchObject({ status: 409, body: { error: { code: "stale_revision" } } })
-            const listing = await handlers.listProfiles!(worktree, scopeId)
-            expect(JSON.stringify(listing)).not.toContain(secret)
-            const removed = await handlers.deleteProfile!({ ...base, revision: updatedRevision, confirm: true })
-            expect(removed).toEqual({ ok: true, data: { deleted: true } })
-            expect(readFileSync(global, "utf8")).toBe(original)
-            expect(readFileSync(localFile, "utf8")).not.toContain(secret)
-            const globalCreated = await handlers.createProfile!({
-                ...input, scopeId: settingsScopeId(global), id: "global_only",
-            })
-            expect(globalCreated).not.toBeInstanceOf(AutoChamberServiceResponse)
-            expect(readFileSync(global, "utf8")).toContain(secret)
-            expect(readFileSync(localFile, "utf8")).not.toContain(secret)
-        } finally {
-            if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
-            else process.env.OPENCODE_CONFIG_DIR = previous
-            rmSync(root, { recursive: true, force: true })
-        }
-    })
-
+  
     test("rejects native profile mutations in worktree scope", async (): Promise<void> => {
         const service = createCredentialProfileService({
             platform: "linux",

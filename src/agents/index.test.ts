@@ -63,10 +63,10 @@ const primaryAgents = ["assist", "advise", "auto", "design", "spy"] as const
 const executeRestToolNames = ["autocode_rest"]
 const executeOpencodeAllowedPermissionKeys = ["autocode_config_*", "autocode_md_*"]
 const executeOpencodeForbiddenToolKeys = ["apply_patch", "bash", "execute", "patch", "task", "write"]
-const executeOpencodeAllowedSkillNames = ["author-agent", "author-command", "customize-opencode", "skill-write", "author-rules"]
+const executeOpencodeAllowedSkillNames = ["author-agent", "author-command", "customize-opencode", "author-skill", "author-rules"]
 const queryAutocodeAllowedPermissionKeys = ["autocode_config_read", "autocode_md_read", "autocode_md_frontmatter_read", "open_websearch*", "webfetch", "websearch*"]
 const queryAutocodeForbiddenWritePermissionKeys = ["apply_patch", "bash", "edit", "execute", "patch", "task", "write"]
-const queryAutocodeAllowedSkillNames = ["author-agent", "author-command", "customize-opencode", "skill-write"]
+const queryAutocodeAllowedSkillNames = ["author-agent", "author-command", "customize-opencode", "author-skill"]
 const managedAgentTiers = {
     compaction: "context",
     title: "cheap",
@@ -724,7 +724,7 @@ describe("agent policies", () => {
             expect(permissionRule(permission, capability)).toBe("allow")
         }
         expect(permissionEffect(agents.advise?.permissions, "external_directory", "/unconfigured/file.md")).toBe("ask")
-        expect(skillPermission["skill-write"]).toBeUndefined()
+        expect(skillPermission["author-skill"]).toBeUndefined()
     })
 
     test("buildAgents exposes spy as visible read-only direct-use primary", () => {

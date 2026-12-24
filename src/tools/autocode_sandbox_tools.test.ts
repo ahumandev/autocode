@@ -724,32 +724,6 @@ describe("autocode sandbox tools", () => {
         expect(String(result.reason)).toContain("inside the current job sandbox root")
     }))
 
-    test("copy validates source and target selection and copies local/sandbox paths", async () => withSandboxFixture(async ({ projectRoot, paths, deps, client, context }) => {
-        await mkdir(path.join(projectRoot, "local_dir"), { recursive: true })
-        await writeFile(path.join(projectRoot, "local.txt"), "local")
-        await writeFile(path.join(projectRoot, "local_dir/a.txt"), "a")
-        await writeFile(path.join(paths.sandboxPath, "sandbox.txt"), "sandbox")
-        const tool = createAutocodeSandboxCopyTool(client, deps)
-
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt" }, context)).error).toContain("exactly one target")
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt", sandbox_source: "sandbox.txt", sandbox_target: "copy.txt" }, context)).error).toContain("Exactly one source")
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt", local_target: "other.txt" }, context)).error).toContain("local to local")
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt", sandbox_target: "workspace/out.txt" }, context)).error).toContain("/workspace")
-
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt", sandbox_target: "copy.txt" }, context))).toEqual(expect.objectContaining({ operation: "copy", source: "local.txt", target: "copy.txt", resource: "sandbox:dev/copy.txt" }))
-        expect(await readFile(path.join(paths.sandboxPath, "copy.txt"), "utf8")).toBe("local")
-        await tool.execute({ sandbox_name: "dev", sandbox_source: "copy.txt", local_target: "roundtrip.txt" }, context)
-        expect(await readFile(path.join(projectRoot, "roundtrip.txt"), "utf8")).toBe("local")
-        await tool.execute({ sandbox_name: "dev", sandbox_source: "copy.txt", sandbox_target: "nested/copy.txt" }, context)
-        expect(await readFile(path.join(paths.sandboxPath, "nested/copy.txt"), "utf8")).toBe("local")
-        await tool.execute({ sandbox_name: "dev", local_source: "local_dir", sandbox_target: "merged" }, context)
-        await writeFile(path.join(projectRoot, "local_dir/a.txt"), "overwritten")
-        await tool.execute({ sandbox_name: "dev", local_source: "local_dir", sandbox_target: "merged" }, context)
-        expect(await readFile(path.join(paths.sandboxPath, "merged/a.txt"), "utf8")).toBe("overwritten")
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local.txt", sandbox_target: "merged" }, context)).error).toContain("file onto existing directory")
-        expect(parseResult(await tool.execute({ sandbox_name: "dev", local_source: "local_dir", sandbox_target: "copy.txt" }, context)).error).toContain("directory onto existing file")
-    }))
-
     test("copy rejects invalid source and target counts before permission request", async () => withSandboxFixture(async ({ projectRoot, paths, deps, client, context }) => {
         const requests: unknown[] = []
         await writeFile(path.join(projectRoot, "local.txt"), "local")

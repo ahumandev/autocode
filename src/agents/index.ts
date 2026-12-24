@@ -725,7 +725,7 @@ function createBaseAgents(capabilities: PlatformCapabilities, projectContext: Ag
                 "autocode_md_*": "allow",
                 skill: {
                     "*": "deny",
-                    "skill-write": "allow",
+                    "author-skill": "allow",
                     "author-agent": "allow",
                     "author-command": "allow",
                     "author-rules": "allow",
@@ -889,8 +889,8 @@ function createBaseAgents(capabilities: PlatformCapabilities, projectContext: Ag
                     "*": "deny",
                     "author-agent": "allow",
                     "author-command": "allow",
+                    "author-skill": "allow",
                     "customize-opencode": "allow", // Build-in to OpenCode
-                    "skill-write": "allow",
                 },
                 webfetch: "allow",
                 "websearch*": "allow",

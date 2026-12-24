@@ -28,19 +28,27 @@ Use this skill only for `AGENTS.md` files.
 ```
 
 Replace placeholders in Root Layout Template as follow:
-* Replace [TITLE] with scope of instructions (e.g. Project name for root AGENTS.md like "Autocode Plugin" or Package purpose for sub AGENTS.md like "Business Services")
+* Replace [TITLE] with scope of instructions (e.g. Project name for root AGENTS.md or Package purpose for sub AGENTS.md like "Business Services")
 * Replace [PURPOSE] with purpose of repo directory (max 20 words)
-* Replace [COMMON RULES] with common or critical rules like forbidden actions/limiting scope
+* Replace [COMMON RULES] with common (applies to most agentic prompts) or critical rules like forbidden actions/limiting scope
   - Group related rules with H2 headers
-  - When rules contradict: Add conditions when to apply which rule (move rules to [CONDITIONAL RULES] section)
+  - Examples of common rules:
+    * Scope of package / directory: e.g. tech used, responsibilities, content included/excluded, etc
+    * How repo/package is organized: e.g. dir structure, special files, how to access relevant config/data, etc.
+  - Examples of critical rules:
+    * Editing style: where/how to edit what, style/tone/formatting, what to avoid/include
+    * Common pitfalls
+    * Non-obvious, non-standard conventions regarding repo/package
+    * Business requirements affecting package architecture
+  - When rules contradict: Add conditional rules (move rules to [CONDITIONAL RULES] section)
   - Must be < 30 words per rule
-* Replace [USER CONTENT] with H2 title and user-provided content only if explicitly requested
-  - Prefer concise bullets unless user specified format
+* Only if explicitly requested by user: Add [USER CONTENT] section but instead with H2 title and user-provided content only in Caveman English or bullets
   - Omit entire [USER CONTENT] section by default  
 * Replace [CONDITIONAL RULES] rules that apply conditionally:
   - Group related conditions with H2 headers
   - Numbered list to indicate priority of conditions
   - Format "If [some condition], then: [rule]"
+  - No conditional rules? Omit entire [CONDITIONAL RULES] section
 
 ## Rules
 
@@ -53,3 +61,4 @@ Replace placeholders in Root Layout Template as follow:
   3. Summarize trivial info
   4. Merge basic instructions (last resort)
 * Use this skill layout/format as example `AGENTS.md`.
+* Keep all `AGENTS.md` lean: non-critical, uncommon decisions, discoveries, details, examples, history, preferences belongs in memory, not AGENTS.md

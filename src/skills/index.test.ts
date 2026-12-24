@@ -14,13 +14,13 @@ const expectedManagedDirectories = [
     "author-fallacies",
     "author-readme",
     "author-rules",
+    "author-skill",
     "code-angular",
     "code-java",
     "code-rest",
     "code-typescript",
     "execute-sandbox",
     "primary-manual",
-    "skill-write",
     "test-jest",
     "test-junit",
     "test-mockito",
@@ -48,7 +48,7 @@ describe("managed skills", () => {
         const managedDirectories = managedSkills.map((skill) => skill.directory).sort()
 
         expect(managedDirectories).toEqual(expectedManagedDirectories)
-        expect(managedDirectories).toContain("skill-write")
+        expect(managedDirectories).toContain("author-skill")
     })
 
     test("loads name, description, and content for every managed skill", () => {

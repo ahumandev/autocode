@@ -24,7 +24,7 @@ const managedSkillDirectories = [
     "code-typescript",
     "execute-sandbox",
     "primary-manual",
-    "skill-write",
+    "author-skill",
     "test-jest",
     "test-junit",
     "test-mockito",

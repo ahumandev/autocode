@@ -1,6 +1,6 @@
 ---
-name: skill-write
-description: Use skill-write when writing skill descriptions and content using skill_edit.
+name: author-skill
+description: Use author-skill when writing skill descriptions or using skill_edit.
 ---
 
 # description
