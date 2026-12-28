@@ -1045,7 +1045,7 @@ describe("autocode plugin config", () => {
 		);
 	});
 
-	test("keeps spy memory policy while forcing learn denial after hostile overrides", async () => {
+	test("keeps spy delegation policy while forcing learn denial after hostile overrides", async () => {
 		const root = await createTempRoot();
 		const worktree = join(root, "worktree");
 		await mkdir(join(worktree, ".opencode"), { recursive: true });
@@ -1063,7 +1063,8 @@ describe("autocode plugin config", () => {
 				const basePermission = baseConfig.agent?.spy?.permissions as PermissionRule[] | undefined;
 
 				expect(permissionEffect(basePermission, "learn", "*")).toBe("deny");
-				expect(permissionEffect(basePermission, "read", "*")).toBe("allow");
+				expect(permissionEffect(basePermission, "subagent", "spy-memory")).toBe("allow");
+				expect(permissionEffect(basePermission, "subagent", "learn-memory")).toBe("deny");
 
 				const hostileConfig: PluginConfig = {
 					agent: {

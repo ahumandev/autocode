@@ -246,23 +246,11 @@ function createBaseAgents(capabilities: PlatformCapabilities, projectContext: Ag
             mode: "primary",
             permission: {
                 "*": "deny",
-                autocode_config_read: "allow",
-                autocode_db_table: "allow",
-                autocode_db_table_read: "allow",
-                autocode_db_tables: "allow",
-                autocode_md_frontmatter_read: "allow",
-                autocode_md_read: "allow",
-                autocode_ssh_config_read: "allow",
-                autocode_ssh_glob: "allow",
-                autocode_ssh_grep_file: "allow",
-                autocode_ssh_list: "allow",
-                "autocode_ssh_read_*": "allow",
-                "excel_get*": "allow",
-                "excel_read*": "allow",
-                "excel_validate*": "allow",
-                glob: "allow",
-                grep: "allow",
-                read: "allow"
+                read: "allow",
+                subagent: {
+                    "*": "deny",
+                    "spy-*": "allow",
+                },
             },
             prompt: spyPrompt,
             tier: "spy",
@@ -1107,6 +1095,109 @@ function createBaseAgents(capabilities: PlatformCapabilities, projectContext: Ag
             temperature: 0.1,
             tier: "context",
         },
+
+        "spy-browser": {
+            description: "Use spy-browser subagent to read web based resources. Ask user to assist with passwords and human verifications.",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                '*': "deny",
+                "chrome*": "allow",
+                openchamber_web: "allow",
+                skill: {
+                    "*": "deny",
+                    "execute-ux": "allow",
+                },
+            },
+            prompt: spyPrompt,
+            tier: "spy",
+        },
+
+        "spy-db": {
+            description: "Use spy-db subagent to find or read db info.",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                "*": "deny",
+                autocode_db_table: "allow",
+                autocode_db_table_read: "allow",
+                autocode_db_tables: "allow",
+            },
+            prompt: spyPrompt,
+            tier: "spy",
+        },
+
+        "spy-files": {
+            description: "Use spy-files subagent to find or read local files like .env, conf, csv, json, md, xls",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                "*": "deny",
+                autocode_config_read: "allow",
+                autocode_md_frontmatter_read: "allow",
+                autocode_md_read: "allow",
+                "excel_get*": "allow",
+                "excel_read*": "allow",
+                "excel_validate*": "allow",
+                external_directory: "allow",
+                glob: "allow",
+                grep: "allow",
+                read: "allow"
+            },
+            prompt: spyPrompt,
+            tier: "spy",
+        },
+
+        "spy-git": {
+            description: "Use spy-git subagent to inspect Git repos, file changes or history.",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                "*": "deny",
+                external_directory: "allow",
+                "git_diff*": "allow",
+                git_log: "allow",
+                git_show: "allow",
+                git_status: "allow",
+                glob: "allow",
+                grep: "allow",
+                read: "allow",
+            },
+            prompt: spyPrompt,
+            tier: "spy",
+        },
+
+        "spy-memory": {
+            description: "Use spy-memory subagent to recall project specs, designs, architecture decisions, external integrations, project conventions/standards/structure, corrections, how to start/use project, ux style rules, environment setup, user preferences.",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                "*": "deny",
+                "autocode_md_frontmatter_read": "allow",
+                "autocode_md_read": "allow",
+                glob: "allow",
+                grep: "allow",
+                read: "allow"
+            },
+            prompt: buildQueryMemoryPrompt(resolveMemoryIndexPath(projectContext.projectDirectory, projectContext.memoryDirectory)),
+            tier: "spy",
+        },
+
+        "spy-ssh": {
+            description: "Use spy-ssh subagent to find or read remote files over ssh.",
+            hidden: true,
+            mode: "subagent",
+            permission: {
+                "*": "deny",
+                autocode_ssh_config_read: "allow",
+                autocode_ssh_glob: "allow",
+                autocode_ssh_grep_file: "allow",
+                autocode_ssh_list: "allow",
+                "autocode_ssh_read_*": "allow",
+            },
+            prompt: spyPrompt,
+            tier: "spy",
+        }
 
     }
 }

@@ -128,6 +128,21 @@ const removedAgentIds = ["document-agents", "document-conventions", "document-co
 const configuredManagedAgentTiers = { balanced: {}, smart: {}, spy: {} }
 
 describe("agent policies", () => {
+    test("buildAgents registers the exact managed agent IDs", () => {
+        const agents = buildV2Agents(createPlatformCapabilities("linux"), {}, { platform: "linux", env: {}, bwrapUsable: true }, configuredManagedAgentTiers)
+
+        expect(Object.keys(agents).sort()).toEqual([
+            "advise", "assist", "assist-browser", "assist-git-conflict", "auto", "auto-author", "auto-design",
+            "auto-feature", "auto-general", "auto-refactor", "auto-research", "auto-review-api", "auto-review-ui",
+            "auto-test", "auto-troubleshoot", "build", "compaction", "design", "execute-author", "execute-code",
+            "execute-config", "execute-debug", "execute-document", "execute-excel", "execute-opencode", "execute-os",
+            "execute-rest", "execute-sandbox", "execute-script", "execute-ssh", "explore", "general", "learn-memory",
+            "plan", "query-autocode", "query-browser", "query-code", "query-config", "query-db", "query-excel",
+            "query-git", "query-memory", "query-os", "query-ssh", "query-text", "query-web", "query-youtube",
+            "spy", "spy-browser", "spy-db", "spy-files", "spy-git", "spy-memory", "spy-ssh", "title",
+        ].sort())
+    })
+
     test("emits ordered V2 rules with shell and subagent actions", () => {
         const agents = buildV2Agents(createPlatformCapabilities("linux"))
         const assist = agents.assist?.permissions
@@ -376,21 +391,6 @@ describe("agent policies", () => {
         expect(agents.auto?.tier).toBe("smart")
         expect(agents.assist?.tier).toBe("balanced")
         expect(permissionRule(agents["execute-document"]?.permission, "autocode_dependencies")).toBeUndefined()
-    })
-
-    test("buildAgents registers the exact current agent ID contract", () => {
-        const agents = buildAgents(createPlatformCapabilities("linux"), {}, { platform: "linux", env: {}, bwrapUsable: true }, configuredManagedAgentTiers)
-        const expectedAgentIds = [
-            ...unaffectedAgentIds,
-            "assist-browser", "assist-git-conflict", "auto-author", "auto-design", "auto-feature", "auto-general", "auto-refactor", "auto-research", "auto-review-api", "auto-review-ui", "auto-test", "auto-troubleshoot",
-            "execute-author", "execute-code", "execute-config", "execute-debug", "execute-document", "execute-excel", "execute-opencode", "execute-os", "execute-rest", "execute-sandbox", "execute-script", "execute-ssh",
-            "learn-memory", "query-autocode", "query-browser", "query-code", "query-config", "query-db", "query-excel", "query-git", "query-memory", "query-os", "query-ssh", "query-text", "query-web", "query-youtube",
-        ]
-
-        expect(Object.keys(agents).sort()).toEqual(expectedAgentIds.sort())
-        for (const agentId of legacyAgentIds) expect(agents[agentId]).toBeUndefined()
-        for (const agentId of removedAgentIds) expect(agents[agentId]).toBeUndefined()
-        for (const agentId of unaffectedAgentIds) expect(agents[agentId]).toBeDefined()
     })
 
     test("agents retain restricted child boundaries", () => {
@@ -727,7 +727,7 @@ describe("agent policies", () => {
         expect(skillPermission["author-skill"]).toBeUndefined()
     })
 
-    test("buildAgents exposes spy as visible read-only direct-use primary", () => {
+    test("buildAgents exposes spy as visible delegation-only primary", () => {
         const agents = buildAgents(createPlatformCapabilities("linux"), {}, { platform: "linux", env: {}, bwrapUsable: true }, configuredManagedAgentTiers)
         const spy = agents.spy
         const permission = spy?.permission
@@ -739,10 +739,16 @@ describe("agent policies", () => {
         expect(spy?.tier).toBe("spy")
         expect(spy?.prompt).toContain(spyPrompt)
         expect(permissionRule(permission, "*")).toBe("deny")
-        for (const toolName of ["autocode_config_read", "autocode_md_frontmatter_read", "autocode_md_read"]) {
-            expect(resolvePermissionRule(rules, toolName)).toBe("allow")
+        expect(permissionRule(permission, "task")).toEqual({ "*": "deny", "spy-*": "allow" })
+        for (const agentName of ["spy-browser", "spy-db", "spy-files", "spy-git", "spy-memory", "spy-ssh"]) {
+            expect(permissionEffect(spy?.permissions, "subagent", agentName)).toBe("allow")
         }
-        expect(permissionRule(permission, "task")).toBeUndefined()
+        for (const agentName of ["learn-memory", "query-memory", "execute-code"]) {
+            expect(permissionEffect(spy?.permissions, "subagent", agentName)).toBe("deny")
+        }
+        expect(permissionEffect(spy?.permissions, "read", "*")).toBe("allow")
+        expect(permissionEffect(agents["spy-files"]?.permissions, "read", "*")).toBe("allow")
+        expect(permissionEffect(agents["spy-memory"]?.permissions, "read", "*")).toBe("allow")
         expect(permissionRule(permission, "autocode_agent_execute")).toBeUndefined()
         expect(permissionRule(permission, "autocode_session_create")).toBeUndefined()
         for (const toolName of ["autocode_ssh_command", "bash", "edit", "execute", "git-commit", "write"]) {

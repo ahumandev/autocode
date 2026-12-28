@@ -2,12 +2,15 @@ import { describe, expect, test } from "bun:test"
 import { spyPrompt } from "./spy"
 
 describe("spyPrompt", () => {
-    test("requires evidence-based safety guidance before manual changes", () => {
+    test("requires concise factual guidance and user-performed actions", () => {
         for (const rule of [
-            "Provide guidance and report evidence for project safety decisions.",
-            "Discover solution before giving implementation steps:",
-            "Gather all critical facts with permitted tools.",
-            "Only 1 modification task to complete ASSIGNMENT: then tell user next task with emojis in Concise English (max 20 words)",
+            "Find facts to answer user questions.",
+            "You may access secrets.",
+            "Only provide info, user perform actions.",
+            "Prefer tools over asking user.",
+            "Tools insufficient? Guide user with tutorial steps and examples to get missing info.",
+            "Always answer every user question, but indicate when *uncertain* or *non-factual opinion*.",
+            "Keep responses very concise and relevant to user request.",
         ]) {
             expect(spyPrompt).toContain(rule)
         }
